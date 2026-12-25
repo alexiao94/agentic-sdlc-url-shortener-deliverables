@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analytics for my-code - URL shortener</title>
+<link rel="stylesheet" href="/app/assets/app.css">
+<script src="/app/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<p class="brand">URL shortener</p>
+<div class="account-actions"><a id="change-password-link" href="/app/password">Change password</a><form class="sign-out" method="post" action="/app/logout"><input type="hidden" name="_csrf" value="tok&amp;&lt;en&quot;&#39;1"><button type="submit" class="button-secondary">Sign out</button></form></div>
+</header>
+<main id="main" tabindex="-1">
+<h1>Analytics for <span class="short-url">my-code</span></h1>
+<dl class="link-details">
+<dt>Short URL</dt>
+<dd class="short-url">http://localhost/my-code</dd>
+<dt>Destination</dt>
+<dd class="target-url">https://example.com/</dd>
+</dl>
+<p class="total">Total clicks: <strong id="total-clicks">0</strong></p>
+<p id="no-clicks">No clicks yet</p>
+<p><a href="/app/links/new">Create a link</a></p>
+</main>
+</body>
+</html>

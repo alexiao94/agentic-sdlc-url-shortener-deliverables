@@ -1,0 +1,1606 @@
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,4 @@
++target/
++data/
++*.iml
++.idea/
+--- /dev/null
++++ b/docs/API.md
+@@ -0,0 +1,27 @@
++# API reference (v1.0.0)
++
++_Generated from the controller source by the documentation agent. Do not edit by hand._
++
++| Method | Path | Handler | Description |
++|---|---|---|---|
++| GET | `/healthz` | `HealthController.health` |  |
++| GET | `/readyz` | `HealthController.ready` |  |
++| POST | `/api/v1/links` | `LinkController.create` |  |
++| GET | `/api/v1/links/{code}` | `LinkController.get` |  |
++| DELETE | `/api/v1/links/{code}` | `LinkController.delete` |  |
++| GET | `/api/v1/links/{code}/stats` | `LinkController.stats` |  |
++| GET | `/{code}` | `RedirectController.redirect` | 302 rather than 301: browsers must not cache the hop, so every click is counted and a link can still be disabled after it has been shared. |
++
++## Errors
++
++All errors use one envelope: `{"error": {"code": "...", "message": "..."}}`.
++
++| HTTP status | Error code |
++|---|---|
++| UNPROCESSABLE_CONTENT | `invalid_url` |
++| UNPROCESSABLE_CONTENT | `invalid_alias` |
++| CONFLICT | `alias_taken` |
++| NOT_FOUND | `not_found` |
++| SERVICE_UNAVAILABLE | `code_generation_failed` |
++| UNAUTHORIZED | `unauthorized` |
++| TOO_MANY_REQUESTS | `rate_limited` |
+--- /dev/null
++++ b/docs/CHANGELOG.md
+@@ -0,0 +1,14 @@
++# Changelog
++
++## 1.0.0 (2026-12-21) - URL shortener v1 - core APIs, analytics and reliability
++
++- REQ-1: Create a short link for an http(s) URL; the service assigns a random 7-character base62 code.
++- REQ-2: Optionally choose a custom alias (3-32 chars of letters, digits, '-', '_'), unique and not reserved.
++- REQ-3: Opening a short link redirects to the destination.
++- REQ-4: Owners can read a link's details and disable it.
++- REQ-5: Click analytics per link - total clicks, unique visitors, clicks per day and top referrers.
++- REQ-6: The management API requires X-API-Key when keys are configured; redirects stay public.
++- REQ-7: Link creation is rate limited per client (default 60 per minute).
++- REQ-8: Only http(s) destinations; no embedded credentials, self-links or private/loopback hosts.
++- REQ-9: Liveness and readiness endpoints for the orchestrator platform.
++
+--- /dev/null
++++ b/docs/CONFIGURATION.md
+@@ -0,0 +1,15 @@
++# Configuration
++
++_Generated from `application.yml`._ Every value can be overridden with the environment variable shown.
++
++| Property | Default / binding |
++|---|---|
++| `shortener.base-url` | `${SHORTENER_BASE_URL:http://localhost:8080}` |
++| `shortener.code-length` | `7` |
++| `shortener.max-url-length` | `2048` |
++| `shortener.create-rate-per-minute` | `${SHORTENER_CREATE_RATE_PER_MINUTE:60}` |
++| `shortener.api-keys` | `${SHORTENER_API_KEYS:}` |
++| `shortener.analytics-secret` | `${SHORTENER_ANALYTICS_SECRET:dev-only-analytics-secret}` |
++| `shortener.cache-size` | `10000` |
++| `shortener.block-private-hosts` | `true` |
++| `shortener.async-analytics` | `true` |
+--- /dev/null
++++ b/pom.xml
+@@ -0,0 +1,61 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<project xmlns="http://maven.apache.org/POM/4.0.0"
++         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
++         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
++    <modelVersion>4.0.0</modelVersion>
++
++    <parent>
++        <groupId>org.springframework.boot</groupId>
++        <artifactId>spring-boot-starter-parent</artifactId>
++        <version>4.2.1</version>
++        <relativePath/>
++    </parent>
++
++    <groupId>com.acme</groupId>
++    <artifactId>shortener-service</artifactId>
++    <version>1.0.0</version>
++    <name>shortener-service</name>
++    <description>URL shortener: short links, redirects and click analytics</description>
++
++    <properties>
++        <java.version>21</java.version>
++    </properties>
++
++    <dependencies>
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-webmvc</artifactId>
++        </dependency>
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-jdbc</artifactId>
++        </dependency>
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-validation</artifactId>
++        </dependency>
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-flyway</artifactId>
++        </dependency>
++        <dependency>
++            <groupId>com.h2database</groupId>
++            <artifactId>h2</artifactId>
++            <scope>runtime</scope>
++        </dependency>
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-test</artifactId>
++            <scope>test</scope>
++        </dependency>
++    </dependencies>
++
++    <build>
++        <plugins>
++            <plugin>
++                <groupId>org.springframework.boot</groupId>
++                <artifactId>spring-boot-maven-plugin</artifactId>
++            </plugin>
++        </plugins>
++    </build>
++</project>
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/ShortenerApplication.java
+@@ -0,0 +1,14 @@
++package com.acme.shortener;
++
++import org.springframework.boot.SpringApplication;
++import org.springframework.boot.autoconfigure.SpringBootApplication;
++import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
++
++@SpringBootApplication
++@ConfigurationPropertiesScan
++public class ShortenerApplication {
++
++    public static void main(String[] args) {
++        SpringApplication.run(ShortenerApplication.class, args);
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/config/AppConfig.java
+@@ -0,0 +1,36 @@
++package com.acme.shortener.config;
++
++import java.time.Clock;
++
++import com.acme.shortener.service.TokenBucketRateLimiter;
++import com.acme.shortener.web.ApiKeyInterceptor;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
++import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
++
++@Configuration
++public class AppConfig implements WebMvcConfigurer {
++
++    private final ShortenerProperties props;
++
++    public AppConfig(ShortenerProperties props) {
++        this.props = props;
++    }
++
++    @Bean
++    Clock clock() {
++        return Clock.systemUTC();
++    }
++
++    @Bean
++    TokenBucketRateLimiter createLinkRateLimiter() {
++        return new TokenBucketRateLimiter(props.createRatePerMinute());
++    }
++
++    @Override
++    public void addInterceptors(InterceptorRegistry registry) {
++        // Management API is authenticated; public redirects are not.
++        registry.addInterceptor(new ApiKeyInterceptor(props.apiKeys())).addPathPatterns("/api/**");
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/config/ShortenerProperties.java
+@@ -0,0 +1,38 @@
++package com.acme.shortener.config;
++
++import java.net.URI;
++import java.util.Set;
++
++import jakarta.validation.constraints.Max;
++import jakarta.validation.constraints.Min;
++import jakarta.validation.constraints.NotBlank;
++import org.springframework.boot.context.properties.ConfigurationProperties;
++import org.springframework.boot.context.properties.bind.DefaultValue;
++import org.springframework.validation.annotation.Validated;
++
++/**
++ * All tunables in one immutable, validated record (bound from {@code shortener.*}).
++ * A bad value fails application start-up instead of failing at request time.
++ */
++@Validated
++@ConfigurationProperties(prefix = "shortener")
++public record ShortenerProperties(
++        @DefaultValue("http://localhost:8080") @NotBlank String baseUrl,
++        @DefaultValue("7") @Min(5) @Max(16) int codeLength,
++        @DefaultValue("2048") @Min(64) int maxUrlLength,
++        @DefaultValue("60") @Min(0) int createRatePerMinute,
++        @DefaultValue Set<String> apiKeys,
++        @DefaultValue("dev-only-analytics-secret") @NotBlank String analyticsSecret,
++        @DefaultValue("10000") @Min(0) int cacheSize,
++        @DefaultValue("true") boolean blockPrivateHosts,
++        @DefaultValue("true") boolean asyncAnalytics) {
++
++    public String baseUrlNormalized() {
++        return baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
++    }
++
++    public String ownHost() {
++        String host = URI.create(baseUrl).getHost();
++        return host == null ? null : host.toLowerCase();
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/domain/Link.java
+@@ -0,0 +1,7 @@
++package com.acme.shortener.domain;
++
++import java.time.Instant;
++
++/** A short link. Immutable; state changes produce a new row version in storage. */
++public record Link(String code, String url, Instant createdAt, boolean disabled) {
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/domain/LinkStats.java
+@@ -0,0 +1,20 @@
++package com.acme.shortener.domain;
++
++import java.time.Instant;
++import java.util.List;
++
++/** Aggregated click analytics for one link. */
++public record LinkStats(
++        String code,
++        long totalClicks,
++        long uniqueVisitors,
++        Instant lastClickedAt,
++        List<DailyClicks> clicksByDay,
++        List<ReferrerClicks> topReferrers) {
++
++    public record DailyClicks(String day, long clicks) {
++    }
++
++    public record ReferrerClicks(String referrer, long clicks) {
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/error/ApiExceptionHandler.java
+@@ -0,0 +1,52 @@
++package com.acme.shortener.error;
++
++import java.util.stream.Collectors;
++
++import com.acme.shortener.web.dto.ErrorResponse;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.http.converter.HttpMessageNotReadableException;
++import org.springframework.web.bind.MethodArgumentNotValidException;
++import org.springframework.web.bind.annotation.ExceptionHandler;
++import org.springframework.web.bind.annotation.RestControllerAdvice;
++
++/** Maps every failure to the single error envelope {@code {"error":{"code","message"}}}. */
++@RestControllerAdvice
++public class ApiExceptionHandler {
++
++    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
++
++    @ExceptionHandler(ShortenerException.class)
++    ResponseEntity<ErrorResponse> domain(ShortenerException ex) {
++        ResponseEntity.BodyBuilder builder = ResponseEntity.status(ex.status());
++        if (ex instanceof ShortenerException.RateLimited limited) {
++            builder.header(HttpHeaders.RETRY_AFTER, Long.toString(limited.retryAfterSeconds()));
++        }
++        return builder.body(ErrorResponse.of(ex.errorCode(), ex.getMessage()));
++    }
++
++    @ExceptionHandler(MethodArgumentNotValidException.class)
++    ResponseEntity<ErrorResponse> invalidBody(MethodArgumentNotValidException ex) {
++        String message = ex.getBindingResult().getFieldErrors().stream()
++                .map(e -> e.getField() + ": " + e.getDefaultMessage())
++                .sorted()
++                .collect(Collectors.joining("; "));
++        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT).body(ErrorResponse.of("validation_error", message));
++    }
++
++    @ExceptionHandler(HttpMessageNotReadableException.class)
++    ResponseEntity<ErrorResponse> unreadable(HttpMessageNotReadableException ex) {
++        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT)
++                .body(ErrorResponse.of("validation_error", "Request body is malformed or has unknown fields"));
++    }
++
++    @ExceptionHandler(Exception.class)
++    ResponseEntity<ErrorResponse> unexpected(Exception ex) {
++        log.error("unhandled_error", ex);
++        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
++                .body(ErrorResponse.of("internal_error", "Unexpected error"));
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/error/ShortenerException.java
+@@ -0,0 +1,76 @@
++package com.acme.shortener.error;
++
++import org.springframework.http.HttpStatus;
++
++/**
++ * Base domain error. Each subtype maps to exactly one HTTP status and one
++ * stable, machine-readable error code that clients may depend on.
++ */
++public class ShortenerException extends RuntimeException {
++
++    private final HttpStatus status;
++    private final String errorCode;
++
++    protected ShortenerException(HttpStatus status, String errorCode, String message) {
++        super(message);
++        this.status = status;
++        this.errorCode = errorCode;
++    }
++
++    public HttpStatus status() {
++        return status;
++    }
++
++    public String errorCode() {
++        return errorCode;
++    }
++
++    public static final class InvalidUrl extends ShortenerException {
++        public InvalidUrl(String message) {
++            super(HttpStatus.UNPROCESSABLE_CONTENT, "invalid_url", message);
++        }
++    }
++
++    public static final class InvalidAlias extends ShortenerException {
++        public InvalidAlias(String message) {
++            super(HttpStatus.UNPROCESSABLE_CONTENT, "invalid_alias", message);
++        }
++    }
++
++    public static final class AliasTaken extends ShortenerException {
++        public AliasTaken(String alias) {
++            super(HttpStatus.CONFLICT, "alias_taken", "Alias '" + alias + "' is already in use");
++        }
++    }
++
++    public static final class NotFound extends ShortenerException {
++        public NotFound(String code) {
++            super(HttpStatus.NOT_FOUND, "not_found", "No active link with code '" + code + "'");
++        }
++    }
++
++    public static final class CodeSpaceExhausted extends ShortenerException {
++        public CodeSpaceExhausted() {
++            super(HttpStatus.SERVICE_UNAVAILABLE, "code_generation_failed", "Could not allocate a unique code; retry");
++        }
++    }
++
++    public static final class Unauthorized extends ShortenerException {
++        public Unauthorized() {
++            super(HttpStatus.UNAUTHORIZED, "unauthorized", "Missing or invalid X-API-Key");
++        }
++    }
++
++    public static final class RateLimited extends ShortenerException {
++        private final long retryAfterSeconds;
++
++        public RateLimited(long retryAfterSeconds) {
++            super(HttpStatus.TOO_MANY_REQUESTS, "rate_limited", "Too many requests");
++            this.retryAfterSeconds = retryAfterSeconds;
++        }
++
++        public long retryAfterSeconds() {
++            return retryAfterSeconds;
++        }
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/repository/LinkRepository.java
+@@ -0,0 +1,81 @@
++package com.acme.shortener.repository;
++
++import java.sql.ResultSet;
++import java.sql.SQLException;
++import java.sql.Timestamp;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.time.ZoneOffset;
++import java.util.List;
++import java.util.Optional;
++
++import com.acme.shortener.domain.Link;
++import com.acme.shortener.domain.LinkStats;
++import org.springframework.dao.DuplicateKeyException;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.stereotype.Repository;
++import org.springframework.transaction.annotation.Transactional;
++
++/**
++ * All SQL lives here, with bound parameters only. Portable SQL (no vendor
++ * functions) so H2 can be swapped for Postgres by configuration alone.
++ */
++@Repository
++public class LinkRepository {
++
++    private final JdbcTemplate jdbc;
++
++    public LinkRepository(JdbcTemplate jdbc) {
++        this.jdbc = jdbc;
++    }
++
++    /** @throws DuplicateKeyException if the code is already taken */
++    public Link insert(String code, String url, Instant createdAt) {
++        jdbc.update("INSERT INTO links (code, url, created_at) VALUES (?, ?, ?)",
++                code, url, Timestamp.from(createdAt));
++        return new Link(code, url, createdAt, false);
++    }
++
++    public Optional<Link> find(String code) {
++        return jdbc.query("SELECT code, url, created_at, disabled FROM links WHERE code = ?",
++                LinkRepository::mapLink, code).stream().findFirst();
++    }
++
++    /** @return true if an active link was disabled */
++    public boolean disable(String code) {
++        return jdbc.update("UPDATE links SET disabled = TRUE WHERE code = ? AND disabled = FALSE", code) == 1;
++    }
++
++    public void recordClick(String code, Instant at, String referrerHost, String visitorId) {
++        LocalDate day = at.atZone(ZoneOffset.UTC).toLocalDate();
++        jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id) VALUES (?, ?, ?, ?, ?)",
++                code, Timestamp.from(at), java.sql.Date.valueOf(day), referrerHost, visitorId);
++    }
++
++    @Transactional(readOnly = true)
++    public LinkStats stats(String code) {
++        var totals = jdbc.queryForMap(
++                "SELECT COUNT(*) AS total, COUNT(DISTINCT visitor_id) AS uniques, MAX(clicked_at) AS last_at "
++                        + "FROM clicks WHERE code = ?", code);
++        List<LinkStats.DailyClicks> byDay = jdbc.query(
++                "SELECT click_day, COUNT(*) AS n FROM clicks WHERE code = ? GROUP BY click_day ORDER BY click_day",
++                (rs, i) -> new LinkStats.DailyClicks(rs.getDate("click_day").toLocalDate().toString(), rs.getLong("n")),
++                code);
++        List<LinkStats.ReferrerClicks> referrers = jdbc.query(
++                "SELECT COALESCE(referrer_host, '(direct)') AS host, COUNT(*) AS n FROM clicks WHERE code = ? "
++                        + "GROUP BY COALESCE(referrer_host, '(direct)') ORDER BY n DESC, host FETCH FIRST 10 ROWS ONLY",
++                (rs, i) -> new LinkStats.ReferrerClicks(rs.getString("host"), rs.getLong("n")),
++                code);
++        Object last = totals.get("LAST_AT");
++        return new LinkStats(code,
++                ((Number) totals.get("TOTAL")).longValue(),
++                ((Number) totals.get("UNIQUES")).longValue(),
++                last == null ? null : ((Timestamp) last).toInstant(),
++                byDay, referrers);
++    }
++
++    private static Link mapLink(ResultSet rs, int row) throws SQLException {
++        return new Link(rs.getString("code"), rs.getString("url"),
++                rs.getTimestamp("created_at").toInstant(), rs.getBoolean("disabled"));
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/ClickAnonymizer.java
+@@ -0,0 +1,59 @@
++package com.acme.shortener.service;
++
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.time.Instant;
++import java.time.ZoneOffset;
++import java.util.HexFormat;
++import java.util.Locale;
++
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++
++/**
++ * Privacy controls for click analytics. Raw IPs, user agents and full
++ * referrer URLs are never stored. A visitor id is an HMAC of
++ * (ip, user agent, UTC day) under a server secret: unique visitors can be
++ * counted per day, but the id cannot be reversed or joined across days.
++ */
++public final class ClickAnonymizer {
++
++    private final SecretKeySpec key;
++
++    public ClickAnonymizer(String secret) {
++        this.key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
++    }
++
++    public String visitorId(String ip, String userAgent, Instant when) {
++        if (ip == null || ip.isBlank()) {
++            return null;
++        }
++        String day = when.atZone(ZoneOffset.UTC).toLocalDate().toString();
++        try {
++            Mac mac = Mac.getInstance("HmacSHA256");
++            mac.init(key);
++            byte[] digest = mac.doFinal((ip + "|" + (userAgent == null ? "" : userAgent) + "|" + day)
++                    .getBytes(StandardCharsets.UTF_8));
++            return HexFormat.of().formatHex(digest, 0, 16);
++        } catch (java.security.GeneralSecurityException e) {
++            throw new IllegalStateException("HmacSHA256 unavailable", e);
++        }
++    }
++
++    /** Keeps only the referring host; paths and query strings can carry personal data. */
++    public static String referrerHost(String referer) {
++        if (referer == null || referer.isBlank()) {
++            return null;
++        }
++        try {
++            String host = URI.create(referer.strip()).getHost();
++            if (host == null) {
++                return null;
++            }
++            host = host.toLowerCase(Locale.ROOT);
++            return host.length() > 255 ? host.substring(0, 255) : host;
++        } catch (IllegalArgumentException e) {
++            return null;
++        }
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/ClickRecorder.java
+@@ -0,0 +1,80 @@
++package com.acme.shortener.service;
++
++import java.time.Clock;
++import java.time.Instant;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLong;
++
++import com.acme.shortener.config.ShortenerProperties;
++import com.acme.shortener.repository.LinkRepository;
++import jakarta.annotation.PreDestroy;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.stereotype.Component;
++
++/**
++ * Writes click events off the redirect path. A slow or failing analytics
++ * write must never delay or break a redirect, so writes go to a bounded
++ * queue; under overload, events are dropped and counted rather than
++ * applying back-pressure to users. Trade-off: up to queue-size events can be
++ * lost on a crash; a durable log (e.g. Kafka) removes that in production.
++ */
++@Component
++public class ClickRecorder {
++
++    private static final Logger log = LoggerFactory.getLogger(ClickRecorder.class);
++
++    private final LinkRepository repository;
++    private final ClickAnonymizer anonymizer;
++    private final Clock clock;
++    private final ExecutorService executor;
++    private final AtomicLong dropped = new AtomicLong();
++
++    public ClickRecorder(LinkRepository repository, ShortenerProperties props, Clock clock) {
++        this.repository = repository;
++        this.anonymizer = new ClickAnonymizer(props.analyticsSecret());
++        this.clock = clock;
++        this.executor = props.asyncAnalytics()
++                ? new ThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(10_000),
++                        Thread.ofVirtual().name("click-writer-", 0).factory(), new ThreadPoolExecutor.AbortPolicy())
++                : null;
++    }
++
++    public void record(String code, String ip, String userAgent, String referer) {
++        Instant now = clock.instant();
++        Runnable write = () -> {
++            try {
++                repository.recordClick(code, now, ClickAnonymizer.referrerHost(referer),
++                        anonymizer.visitorId(ip, userAgent, now));
++            } catch (RuntimeException e) {
++                log.error("click_record_failed code={}", code, e);
++            }
++        };
++        if (executor == null) {
++            write.run();
++            return;
++        }
++        try {
++            executor.execute(write);
++        } catch (RejectedExecutionException e) {
++            long total = dropped.incrementAndGet();
++            log.warn("click_dropped code={} dropped_total={}", code, total);
++        }
++    }
++
++    public long droppedCount() {
++        return dropped.get();
++    }
++
++    @PreDestroy
++    void shutdown() throws InterruptedException {
++        if (executor != null) {
++            executor.shutdown();
++            executor.awaitTermination(5, TimeUnit.SECONDS);
++        }
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/CodeGenerator.java
+@@ -0,0 +1,28 @@
++package com.acme.shortener.service;
++
++import java.security.SecureRandom;
++
++import org.springframework.stereotype.Component;
++
++/**
++ * Random base62 codes. Random (not sequential) so links cannot be enumerated;
++ * 62^7 is about 3.5e12, so collisions are rare and are resolved by retrying on
++ * the database primary key rather than by a racy pre-check.
++ */
++@Component
++public class CodeGenerator {
++
++    static final String ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
++    private final SecureRandom random = new SecureRandom();
++
++    public String next(int length) {
++        if (length < 4) {
++            throw new IllegalArgumentException("code length must be at least 4");
++        }
++        StringBuilder sb = new StringBuilder(length);
++        for (int i = 0; i < length; i++) {
++            sb.append(ALPHABET.charAt(random.nextInt(ALPHABET.length())));
++        }
++        return sb.toString();
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/LinkService.java
+@@ -0,0 +1,88 @@
++package com.acme.shortener.service;
++
++import java.time.Clock;
++
++import com.acme.shortener.config.ShortenerProperties;
++import com.acme.shortener.domain.Link;
++import com.acme.shortener.domain.LinkStats;
++import com.acme.shortener.error.ShortenerException;
++import com.acme.shortener.repository.LinkRepository;
++import com.acme.shortener.validation.UrlValidator;
++import org.springframework.dao.DuplicateKeyException;
++import org.springframework.stereotype.Service;
++
++/** Business rules for links. Framework-light so it can be unit tested directly. */
++@Service
++public class LinkService {
++
++    static final int MAX_CODE_ATTEMPTS = 5;
++
++    private final LinkRepository repository;
++    private final CodeGenerator codes;
++    private final ShortenerProperties props;
++    private final Clock clock;
++    private final LruCache<String, Link> cache;
++
++    public LinkService(LinkRepository repository, CodeGenerator codes, ShortenerProperties props, Clock clock) {
++        this.repository = repository;
++        this.codes = codes;
++        this.props = props;
++        this.clock = clock;
++        this.cache = new LruCache<>(props.cacheSize());
++    }
++
++    public String shortUrl(String code) {
++        return props.baseUrlNormalized() + "/" + code;
++    }
++
++    public Link create(String url, String customAlias) {
++        String clean = UrlValidator.validateUrl(url, props.maxUrlLength(), props.ownHost(), props.blockPrivateHosts());
++        var now = clock.instant();
++        if (customAlias != null) {
++            String alias = UrlValidator.validateAlias(customAlias);
++            try {
++                return repository.insert(alias, clean, now);
++            } catch (DuplicateKeyException e) {
++                throw new ShortenerException.AliasTaken(alias);
++            }
++        }
++        for (int attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
++            try {
++                return repository.insert(codes.next(props.codeLength()), clean, now);
++            } catch (DuplicateKeyException collision) {
++                // retry with a fresh random code
++            }
++        }
++        throw new ShortenerException.CodeSpaceExhausted();
++    }
++
++    public Link get(String code) {
++        return repository.find(code).orElseThrow(() -> new ShortenerException.NotFound(code));
++    }
++
++    /** Redirect hot path: cached lookup that only returns active links. */
++    public Link resolve(String code) {
++        Link link = cache.get(code).orElse(null);
++        if (link == null) {
++            link = repository.find(code).orElse(null);
++            if (link != null) {
++                cache.put(code, link);
++            }
++        }
++        if (link == null || link.disabled()) {
++            throw new ShortenerException.NotFound(code);
++        }
++        return link;
++    }
++
++    public void delete(String code) {
++        if (!repository.disable(code)) {
++            throw new ShortenerException.NotFound(code);
++        }
++    }
++
++    public LinkStats stats(String code) {
++        get(code);
++        return repository.stats(code);
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/LruCache.java
+@@ -0,0 +1,40 @@
++package com.acme.shortener.service;
++
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Optional;
++
++/** Small synchronized LRU cache for the redirect hot path. */
++public final class LruCache<K, V> {
++
++    private final int capacity;
++    private final LinkedHashMap<K, V> map;
++
++    public LruCache(int capacity) {
++        this.capacity = Math.max(0, capacity);
++        this.map = new LinkedHashMap<>(16, 0.75f, true) {
++            @Override
++            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
++                return size() > LruCache.this.capacity;
++            }
++        };
++    }
++
++    public synchronized Optional<V> get(K key) {
++        return Optional.ofNullable(map.get(key));
++    }
++
++    public synchronized void put(K key, V value) {
++        if (capacity > 0) {
++            map.put(key, value);
++        }
++    }
++
++    public synchronized void invalidate(K key) {
++        map.remove(key);
++    }
++
++    public synchronized int size() {
++        return map.size();
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/TokenBucketRateLimiter.java
+@@ -0,0 +1,58 @@
++package com.acme.shortener.service;
++
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.function.LongSupplier;
++
++import com.acme.shortener.error.ShortenerException.RateLimited;
++
++/**
++ * Per-key token bucket. State is per process: with N replicas the effective
++ * limit is N x rate. That is an accepted prototype trade-off; a shared store
++ * (e.g. Redis) can replace this class behind the same {@link #acquire} call.
++ */
++public final class TokenBucketRateLimiter {
++
++    private final double tokensPerNano;
++    private final double capacity;
++    private final LongSupplier nanoClock;
++    private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
++
++    public TokenBucketRateLimiter(int perMinute, int burst, LongSupplier nanoClock) {
++        this.tokensPerNano = perMinute / 60e9;
++        this.capacity = burst;
++        this.nanoClock = nanoClock;
++    }
++
++    public TokenBucketRateLimiter(int perMinute) {
++        this(perMinute, perMinute, System::nanoTime);
++    }
++
++    /** Consumes one token for {@code key} or throws {@link RateLimited}. */
++    public void acquire(String key) {
++        if (tokensPerNano <= 0) {
++            return; // limiting disabled
++        }
++        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity, nanoClock.getAsLong()));
++        synchronized (bucket) {
++            long now = nanoClock.getAsLong();
++            bucket.tokens = Math.min(capacity, bucket.tokens + (now - bucket.updatedNanos) * tokensPerNano);
++            bucket.updatedNanos = now;
++            if (bucket.tokens >= 1) {
++                bucket.tokens -= 1;
++                return;
++            }
++            long retryAfterSeconds = (long) Math.ceil((1 - bucket.tokens) / tokensPerNano / 1e9);
++            throw new RateLimited(Math.max(1, retryAfterSeconds));
++        }
++    }
++
++    private static final class Bucket {
++        double tokens;
++        long updatedNanos;
++
++        Bucket(double tokens, long updatedNanos) {
++            this.tokens = tokens;
++            this.updatedNanos = updatedNanos;
++        }
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/validation/UrlValidator.java
+@@ -0,0 +1,105 @@
++package com.acme.shortener.validation;
++
++import java.net.InetAddress;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.Locale;
++import java.util.Set;
++import java.util.regex.Pattern;
++
++import com.acme.shortener.error.ShortenerException.InvalidAlias;
++import com.acme.shortener.error.ShortenerException.InvalidUrl;
++
++/**
++ * Input validation. A shortener is an open redirector by design, so this is
++ * the primary abuse control: http(s) only, no embedded credentials, no links
++ * back to ourselves (redirect loops) and, by default, no private destinations.
++ * No DNS lookups are made here: resolution at create time would be slow and
++ * would not protect against DNS rebinding anyway.
++ */
++public final class UrlValidator {
++
++    public static final Pattern ALIAS = Pattern.compile("^[A-Za-z0-9_-]{3,32}$");
++    public static final Set<String> RESERVED_ALIASES =
++            Set.of("api", "docs", "healthz", "readyz", "static", "admin", "error", "favicon.ico");
++    private static final Set<String> SCHEMES = Set.of("http", "https");
++    private static final Pattern IPV4_LITERAL = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){3}$");
++
++    private UrlValidator() {
++    }
++
++    public static String validateUrl(String raw, int maxLength, String ownHost, boolean blockPrivate) {
++        if (raw == null || raw.isBlank()) {
++            throw new InvalidUrl("URL must not be empty");
++        }
++        String url = raw.strip();
++        if (url.length() > maxLength) {
++            throw new InvalidUrl("URL exceeds " + maxLength + " characters");
++        }
++        if (url.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
++            throw new InvalidUrl("URL must not contain whitespace or control characters");
++        }
++        URI uri;
++        try {
++            uri = new URI(url);
++        } catch (URISyntaxException e) {
++            throw new InvalidUrl("URL is malformed");
++        }
++        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
++        if (!SCHEMES.contains(scheme)) {
++            throw new InvalidUrl("Only http and https URLs are allowed");
++        }
++        if (uri.getRawAuthority() != null && uri.getRawAuthority().contains("@")) {
++            throw new InvalidUrl("URLs with embedded credentials are not allowed");
++        }
++        String host = uri.getHost();
++        if (host == null || host.isBlank()) {
++            throw new InvalidUrl("URL must include a valid host");
++        }
++        host = host.toLowerCase(Locale.ROOT);
++        if (uri.getPort() > 65535) {
++            throw new InvalidUrl("URL port is out of range");
++        }
++        if (host.equals(ownHost)) {
++            throw new InvalidUrl("URL must not point back to this shortener");
++        }
++        if (blockPrivate && isPrivateHost(host)) {
++            throw new InvalidUrl("URL must not point to a private or loopback address");
++        }
++        return url;
++    }
++
++    public static String validateAlias(String alias) {
++        if (alias == null || !ALIAS.matcher(alias).matches()) {
++            throw new InvalidAlias("Alias must be 3-32 characters of letters, digits, '-' or '_'");
++        }
++        if (RESERVED_ALIASES.contains(alias.toLowerCase(Locale.ROOT))) {
++            throw new InvalidAlias("Alias '" + alias + "' is reserved");
++        }
++        return alias;
++    }
++
++    static boolean isPrivateHost(String host) {
++        if (host.equals("localhost") || host.endsWith(".localhost") || host.endsWith(".internal")
++                || host.endsWith(".local")) {
++            return true;
++        }
++        boolean ipv6 = host.startsWith("[") && host.endsWith("]");
++        if (!ipv6 && !IPV4_LITERAL.matcher(host).matches()) {
++            return false; // a hostname; deliberately not resolved (see class comment)
++        }
++        try {
++            // Literal addresses only, so getByName performs no DNS lookup.
++            InetAddress ip = InetAddress.getByName(ipv6 ? host.substring(1, host.length() - 1) : host);
++            return ip.isLoopbackAddress() || ip.isSiteLocalAddress() || ip.isLinkLocalAddress()
++                    || ip.isAnyLocalAddress() || ip.isMulticastAddress() || isUniqueLocalV6(ip);
++        } catch (Exception e) {
++            return true; // unparseable literal: fail closed
++        }
++    }
++
++    private static boolean isUniqueLocalV6(InetAddress ip) {
++        byte[] b = ip.getAddress();
++        return b.length == 16 && (b[0] & 0xFE) == 0xFC; // fc00::/7
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/ApiKeyInterceptor.java
+@@ -0,0 +1,46 @@
++package com.acme.shortener.web;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.List;
++import java.util.Set;
++
++import com.acme.shortener.error.ShortenerException;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import org.springframework.web.servlet.HandlerInterceptor;
++
++/**
++ * Requires {@code X-API-Key} on the management API when keys are configured.
++ * With no keys configured (local development) the API is open. Comparison is
++ * constant-time to avoid leaking key prefixes through timing.
++ */
++public class ApiKeyInterceptor implements HandlerInterceptor {
++
++    public static final String HEADER = "X-API-Key";
++    private final List<byte[]> keys;
++
++    public ApiKeyInterceptor(Set<String> keys) {
++        this.keys = keys.stream().filter(k -> !k.isBlank()).map(k -> k.getBytes(StandardCharsets.UTF_8)).toList();
++    }
++
++    @Override
++    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
++        if (keys.isEmpty()) {
++            return true;
++        }
++        String presented = request.getHeader(HEADER);
++        if (presented == null) {
++            throw new ShortenerException.Unauthorized();
++        }
++        byte[] candidate = presented.getBytes(StandardCharsets.UTF_8);
++        boolean ok = false;
++        for (byte[] key : keys) {
++            ok |= MessageDigest.isEqual(candidate, key);
++        }
++        if (!ok) {
++            throw new ShortenerException.Unauthorized();
++        }
++        return true;
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/HealthController.java
+@@ -0,0 +1,37 @@
++package com.acme.shortener.web;
++
++import java.util.Map;
++
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.RestController;
++
++/** Liveness (process up) and readiness (database reachable, schema migrated). */
++@RestController
++public class HealthController {
++
++    private final JdbcTemplate jdbc;
++
++    public HealthController(JdbcTemplate jdbc) {
++        this.jdbc = jdbc;
++    }
++
++    @GetMapping("/healthz")
++    public Map<String, String> health() {
++        return Map.of("status", "ok");
++    }
++
++    @GetMapping("/readyz")
++    public ResponseEntity<Map<String, Object>> ready() {
++        try {
++            Integer schema = jdbc.queryForObject(
++                    "SELECT MAX(CAST(\"version\" AS INTEGER)) FROM \"flyway_schema_history\" WHERE \"success\" = TRUE",
++                    Integer.class);
++            return ResponseEntity.ok(Map.of("status", "ready", "schemaVersion", schema == null ? 0 : schema));
++        } catch (RuntimeException e) {
++            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("status", "unavailable"));
++        }
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/LinkController.java
+@@ -0,0 +1,67 @@
++package com.acme.shortener.web;
++
++import java.net.URI;
++
++import com.acme.shortener.domain.Link;
++import com.acme.shortener.domain.LinkStats;
++import com.acme.shortener.service.LinkService;
++import com.acme.shortener.service.TokenBucketRateLimiter;
++import com.acme.shortener.web.dto.CreateLinkRequest;
++import com.acme.shortener.web.dto.LinkResponse;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.validation.Valid;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.DeleteMapping;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestBody;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RestController;
++
++/** Management API (authenticated when API keys are configured). HTTP concerns only. */
++@RestController
++@RequestMapping("/api/v1/links")
++public class LinkController {
++
++    private static final Logger log = LoggerFactory.getLogger(LinkController.class);
++
++    private final LinkService service;
++    private final TokenBucketRateLimiter createLimiter;
++
++    public LinkController(LinkService service, TokenBucketRateLimiter createLimiter) {
++        this.service = service;
++        this.createLimiter = createLimiter;
++    }
++
++    @PostMapping
++    public ResponseEntity<LinkResponse> create(@Valid @RequestBody CreateLinkRequest body, HttpServletRequest request) {
++        createLimiter.acquire(request.getRemoteAddr());
++        Link link = service.create(body.url(), body.customAlias());
++        log.info("link_created code={}", link.code());
++        return ResponseEntity.created(URI.create("/api/v1/links/" + link.code())).body(toResponse(link));
++    }
++
++    @GetMapping("/{code}")
++    public LinkResponse get(@PathVariable String code) {
++        return toResponse(service.get(code));
++    }
++
++    @DeleteMapping("/{code}")
++    public ResponseEntity<Void> delete(@PathVariable String code) {
++        service.delete(code);
++        log.info("link_disabled code={}", code);
++        return ResponseEntity.noContent().build();
++    }
++
++    @GetMapping("/{code}/stats")
++    public LinkStats stats(@PathVariable String code) {
++        return service.stats(code);
++    }
++
++    private LinkResponse toResponse(Link link) {
++        return LinkResponse.from(link, service.shortUrl(link.code()));
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/RedirectController.java
+@@ -0,0 +1,43 @@
++package com.acme.shortener.web;
++
++import java.net.URI;
++
++import com.acme.shortener.domain.Link;
++import com.acme.shortener.service.ClickRecorder;
++import com.acme.shortener.service.LinkService;
++import jakarta.servlet.http.HttpServletRequest;
++import org.springframework.http.CacheControl;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.RestController;
++
++/** Public redirect endpoint: the latency-critical path. */
++@RestController
++public class RedirectController {
++
++    private final LinkService service;
++    private final ClickRecorder clicks;
++
++    public RedirectController(LinkService service, ClickRecorder clicks) {
++        this.service = service;
++        this.clicks = clicks;
++    }
++
++    /**
++     * 302 rather than 301: browsers must not cache the hop, so every click is
++     * counted and a link can still be disabled after it has been shared.
++     */
++    @GetMapping("/{code:[A-Za-z0-9_-]{3,32}}")
++    public ResponseEntity<Void> redirect(@PathVariable String code, HttpServletRequest request) {
++        Link link = service.resolve(code);
++        clicks.record(code, request.getRemoteAddr(), request.getHeader(HttpHeaders.USER_AGENT),
++                request.getHeader(HttpHeaders.REFERER));
++        return ResponseEntity.status(HttpStatus.FOUND)
++                .location(URI.create(link.url()))
++                .cacheControl(CacheControl.noStore().cachePrivate())
++                .build();
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/dto/CreateLinkRequest.java
+@@ -0,0 +1,13 @@
++package com.acme.shortener.web.dto;
++
++import jakarta.validation.constraints.NotBlank;
++
++/**
++ * Request to shorten a URL. Unknown JSON fields are rejected
++ * ({@code spring.jackson.deserialization.fail-on-unknown-properties}).
++ *
++ * @param url         destination, http or https only
++ * @param customAlias optional vanity code, 3-32 chars of {@code [A-Za-z0-9_-]}
++ */
++public record CreateLinkRequest(@NotBlank String url, String customAlias) {
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/dto/ErrorResponse.java
+@@ -0,0 +1,11 @@
++package com.acme.shortener.web.dto;
++
++public record ErrorResponse(Body error) {
++
++    public record Body(String code, String message) {
++    }
++
++    public static ErrorResponse of(String code, String message) {
++        return new ErrorResponse(new Body(code, message));
++    }
++}
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/dto/LinkResponse.java
+@@ -0,0 +1,12 @@
++package com.acme.shortener.web.dto;
++
++import java.time.Instant;
++
++import com.acme.shortener.domain.Link;
++
++public record LinkResponse(String code, String shortUrl, String url, Instant createdAt, boolean disabled) {
++
++    public static LinkResponse from(Link link, String shortUrl) {
++        return new LinkResponse(link.code(), shortUrl, link.url(), link.createdAt(), link.disabled());
++    }
++}
+--- /dev/null
++++ b/src/main/resources/application.yml
+@@ -0,0 +1,28 @@
++spring:
++  application:
++    name: shortener-service
++  datasource:
++    url: ${SHORTENER_DB_URL:jdbc:h2:file:./data/shortener;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE}
++    username: ${SHORTENER_DB_USER:sa}
++    password: ${SHORTENER_DB_PASSWORD:}
++  jackson:
++    deserialization:
++      fail-on-unknown-properties: true
++  mvc:
++    problemdetails:
++      enabled: false
++
++server:
++  port: ${PORT:8080}
++  shutdown: graceful
++
++shortener:
++  base-url: ${SHORTENER_BASE_URL:http://localhost:8080}
++  code-length: 7
++  max-url-length: 2048
++  create-rate-per-minute: ${SHORTENER_CREATE_RATE_PER_MINUTE:60}
++  api-keys: ${SHORTENER_API_KEYS:}
++  analytics-secret: ${SHORTENER_ANALYTICS_SECRET:dev-only-analytics-secret}
++  cache-size: 10000
++  block-private-hosts: true
++  async-analytics: true
+--- /dev/null
++++ b/src/main/resources/db/migration/V1__create_links_and_clicks.sql
+@@ -0,0 +1,18 @@
++-- Released migrations are immutable: add V<n+1>__*.sql instead of editing this file.
++CREATE TABLE links (
++    code        VARCHAR(32)   NOT NULL PRIMARY KEY,
++    url         VARCHAR(2048) NOT NULL,
++    created_at  TIMESTAMP     NOT NULL,
++    disabled    BOOLEAN       DEFAULT FALSE NOT NULL
++);
++
++CREATE TABLE clicks (
++    id             BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
++    code           VARCHAR(32)  NOT NULL REFERENCES links (code),
++    clicked_at     TIMESTAMP    NOT NULL,
++    click_day      DATE         NOT NULL,
++    referrer_host  VARCHAR(255),
++    visitor_id     VARCHAR(64)
++);
++
++CREATE INDEX idx_clicks_code_day ON clicks (code, click_day);
+--- /dev/null
++++ b/src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
+@@ -0,0 +1,135 @@
++package com.acme.shortener;
++
++import static org.hamcrest.Matchers.hasLength;
++import static org.hamcrest.Matchers.startsWith;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import com.jayway.jsonpath.JsonPath;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.http.MediaType;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.ResultActions;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++import org.springframework.web.context.WebApplicationContext;
++
++/** Full-stack tests: real Spring context, real H2 database, real Flyway migrations. */
++@SpringBootTest
++@ActiveProfiles("test")
++class LinkApiIntegrationTest {
++
++    @Autowired
++    WebApplicationContext context;
++    MockMvc mvc;
++
++    @BeforeEach
++    void setUp() {
++        mvc = MockMvcBuilders.webAppContextSetup(context).build();
++    }
++
++    ResultActions create(String json) throws Exception {
++        return mvc.perform(post("/api/v1/links").contentType(MediaType.APPLICATION_JSON).content(json));
++    }
++
++    String createCode(String url) throws Exception {
++        String body = create("{\"url\":\"" + url + "\"}").andExpect(status().isCreated())
++                .andReturn().getResponse().getContentAsString();
++        return JsonPath.read(body, "$.code");
++    }
++
++    @Test
++    void createReturnsShortLink() throws Exception {
++        create("{\"url\":\"https://example.com/a?b=1\"}")
++                .andExpect(status().isCreated())
++                .andExpect(jsonPath("$.code", hasLength(7)))
++                .andExpect(jsonPath("$.shortUrl", startsWith("http://sho.rt/")))
++                .andExpect(jsonPath("$.url").value("https://example.com/a?b=1"))
++                .andExpect(header().string("Location", startsWith("/api/v1/links/")));
++    }
++
++    @Test
++    void redirectIsCountedInStats() throws Exception {
++        String code = createCode("https://example.com/page");
++        mvc.perform(get("/" + code).header("Referer", "https://News.example.org/post/1?u=me"))
++                .andExpect(status().isFound())
++                .andExpect(header().string("Location", "https://example.com/page"))
++                .andExpect(header().string("Cache-Control", "no-store, private"));
++        mvc.perform(get("/" + code));
++        mvc.perform(get("/api/v1/links/" + code + "/stats"))
++                .andExpect(status().isOk())
++                .andExpect(jsonPath("$.totalClicks").value(2))
++                .andExpect(jsonPath("$.uniqueVisitors").value(1))
++                .andExpect(jsonPath("$.clicksByDay.length()").value(1))
++                .andExpect(jsonPath("$.topReferrers[0].clicks").value(1))
++                .andExpect(jsonPath("$.topReferrers[?(@.referrer=='news.example.org')]").exists());
++    }
++
++    @Test
++    void customAliasConflictIs409() throws Exception {
++        create("{\"url\":\"https://example.com\",\"customAlias\":\"spring-sale\"}").andExpect(status().isCreated());
++        mvc.perform(get("/spring-sale")).andExpect(status().isFound());
++        create("{\"url\":\"https://example.org\",\"customAlias\":\"spring-sale\"}")
++                .andExpect(status().isConflict())
++                .andExpect(jsonPath("$.error.code").value("alias_taken"));
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = {"api", "healthz", "ab", "bad alias!"})
++    void invalidAliasesRejected(String alias) throws Exception {
++        create("{\"url\":\"https://example.com\",\"customAlias\":\"" + alias + "\"}")
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("invalid_alias"));
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = {"javascript:alert(1)", "ftp://example.com", "https://", "http://127.0.0.1/admin",
++            "http://user:pw@example.com", "http://sho.rt/loop", "https://exa mple.com"})
++    void invalidUrlsRejected(String url) throws Exception {
++        create("{\"url\":\"" + url + "\"}")
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("invalid_url"));
++    }
++
++    @Test
++    void unknownFieldsAndMissingUrlRejected() throws Exception {
++        create("{\"url\":\"https://example.com\",\"admin\":true}")
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("validation_error"));
++        create("{}").andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("validation_error"));
++    }
++
++    @Test
++    void unknownCodeIs404() throws Exception {
++        mvc.perform(get("/nope123")).andExpect(status().isNotFound())
++                .andExpect(jsonPath("$.error.code").value("not_found"));
++        mvc.perform(get("/api/v1/links/nope123")).andExpect(status().isNotFound());
++        mvc.perform(get("/api/v1/links/nope123/stats")).andExpect(status().isNotFound());
++    }
++
++    @Test
++    void deleteDisablesLink() throws Exception {
++        String code = createCode("https://example.com/x");
++        mvc.perform(delete("/api/v1/links/" + code)).andExpect(status().isNoContent());
++        mvc.perform(get("/api/v1/links/" + code)).andExpect(jsonPath("$.disabled").value(true));
++        mvc.perform(delete("/api/v1/links/" + code)).andExpect(status().isNotFound());
++    }
++
++    @Test
++    void healthAndReadiness() throws Exception {
++        mvc.perform(get("/healthz")).andExpect(jsonPath("$.status").value("ok"));
++        mvc.perform(get("/readyz")).andExpect(status().isOk())
++                .andExpect(jsonPath("$.status").value("ready"))
++                .andExpect(jsonPath("$.schemaVersion").value(1));
++    }
++}
+--- /dev/null
++++ b/src/test/java/com/acme/shortener/SecurityIntegrationTest.java
+@@ -0,0 +1,55 @@
++package com.acme.shortener;
++
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import com.jayway.jsonpath.JsonPath;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.http.MediaType;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++import org.springframework.web.context.WebApplicationContext;
++
++/** API-key auth and create-rate limiting, with those controls switched on. */
++@SpringBootTest(properties = {"shortener.api-keys=s3cret", "shortener.create-rate-per-minute=2"})
++@ActiveProfiles("test")
++class SecurityIntegrationTest {
++
++    @Autowired
++    WebApplicationContext context;
++    MockMvc mvc;
++
++    @BeforeEach
++    void setUp() {
++        mvc = MockMvcBuilders.webAppContextSetup(context).build();
++    }
++
++    @Test
++    void apiKeyRequiredForManagementButNotForRedirects() throws Exception {
++        String json = "{\"url\":\"https://example.com\"}";
++        mvc.perform(post("/api/v1/links").contentType(MediaType.APPLICATION_JSON).content(json))
++                .andExpect(status().isUnauthorized())
++                .andExpect(jsonPath("$.error.code").value("unauthorized"));
++        mvc.perform(post("/api/v1/links").header("X-API-Key", "wrong").contentType(MediaType.APPLICATION_JSON).content(json))
++                .andExpect(status().isUnauthorized());
++        String body = mvc.perform(post("/api/v1/links").header("X-API-Key", "s3cret")
++                        .contentType(MediaType.APPLICATION_JSON).content(json))
++                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
++        mvc.perform(get("/" + JsonPath.read(body, "$.code"))).andExpect(status().isFound());
++
++        // Rate limit: burst of 2 per minute per client, the first was consumed above.
++        mvc.perform(post("/api/v1/links").header("X-API-Key", "s3cret").contentType(MediaType.APPLICATION_JSON).content(json))
++                .andExpect(status().isCreated());
++        mvc.perform(post("/api/v1/links").header("X-API-Key", "s3cret").contentType(MediaType.APPLICATION_JSON).content(json))
++                .andExpect(status().isTooManyRequests())
++                .andExpect(header().exists("Retry-After"))
++                .andExpect(jsonPath("$.error.code").value("rate_limited"));
++    }
++}
+--- /dev/null
++++ b/src/test/java/com/acme/shortener/UnitTests.java
+@@ -0,0 +1,131 @@
++package com.acme.shortener;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import java.time.Instant;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.atomic.AtomicLong;
++
++import com.acme.shortener.error.ShortenerException;
++import com.acme.shortener.service.ClickAnonymizer;
++import com.acme.shortener.service.CodeGenerator;
++import com.acme.shortener.service.LruCache;
++import com.acme.shortener.service.TokenBucketRateLimiter;
++import com.acme.shortener.validation.UrlValidator;
++import org.junit.jupiter.api.Nested;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++/** Fast unit tests for the framework-free components. */
++class UnitTests {
++
++    @Nested
++    class Codes {
++        @Test
++        void generatesUniqueBase62Codes() {
++            CodeGenerator gen = new CodeGenerator();
++            Set<String> seen = new HashSet<>();
++            for (int i = 0; i < 1000; i++) {
++                String code = gen.next(7);
++                assertThat(code).hasSize(7).matches("[A-Za-z0-9]+");
++                seen.add(code);
++            }
++            assertThat(seen).hasSize(1000);
++            assertThatThrownBy(() -> gen.next(3)).isInstanceOf(IllegalArgumentException.class);
++        }
++    }
++
++    @Nested
++    class Urls {
++        @ParameterizedTest
++        @ValueSource(strings = {"https://example.com", "http://example.com:8080/x?y=1#z", "https://sub.example.co.uk/"})
++        void accepts(String url) {
++            assertThat(UrlValidator.validateUrl(url, 2048, "sho.rt", true)).isEqualTo(url);
++        }
++
++        @ParameterizedTest
++        @ValueSource(strings = {"http://10.0.0.1/", "http://[::1]/", "http://localhost/", "http://metadata.internal/",
++                "http://192.168.1.1/", "http://169.254.169.254/latest", "http://[fd00::1]/", "data:text/html,hi"})
++        void rejectsPrivateAndNonHttp(String url) {
++            assertThatThrownBy(() -> UrlValidator.validateUrl(url, 2048, "sho.rt", true))
++                    .isInstanceOf(ShortenerException.InvalidUrl.class);
++        }
++
++        @Test
++        void privateAllowedWhenBlockingDisabled() {
++            assertThat(UrlValidator.validateUrl("http://10.0.0.1/", 2048, null, false)).isNotNull();
++        }
++
++        @Test
++        void enforcesLength() {
++            assertThatThrownBy(() -> UrlValidator.validateUrl("https://example.com/" + "a".repeat(100), 50, null, true))
++                    .isInstanceOf(ShortenerException.InvalidUrl.class);
++        }
++    }
++
++    @Nested
++    class RateLimiting {
++        @Test
++        void bucketRefillsOverTime() {
++            AtomicLong now = new AtomicLong();
++            TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(60, 2, now::get);
++            limiter.acquire("a");
++            limiter.acquire("a");
++            assertThatThrownBy(() -> limiter.acquire("a"))
++                    .isInstanceOfSatisfying(ShortenerException.RateLimited.class,
++                            e -> assertThat(e.retryAfterSeconds()).isEqualTo(1));
++            limiter.acquire("b"); // buckets are per key
++            now.addAndGet(1_000_000_000L);
++            limiter.acquire("a");
++        }
++
++        @Test
++        void zeroRateDisablesLimiting() {
++            TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(0);
++            for (int i = 0; i < 100; i++) {
++                limiter.acquire("a");
++            }
++        }
++    }
++
++    @Nested
++    class Caching {
++        @Test
++        void evictsLeastRecentlyUsed() {
++            LruCache<String, Integer> cache = new LruCache<>(2);
++            cache.put("a", 1);
++            cache.put("b", 2);
++            assertThat(cache.get("a")).contains(1);
++            cache.put("c", 3);
++            assertThat(cache.get("b")).isEmpty();
++            assertThat(cache.get("a")).contains(1);
++            cache.invalidate("a");
++            assertThat(cache.get("a")).isEmpty();
++        }
++    }
++
++    @Nested
++    class Privacy {
++        final ClickAnonymizer anonymizer = new ClickAnonymizer("k");
++        final Instant day1 = Instant.parse("2026-01-02T12:00:00Z");
++
++        @Test
++        void visitorIdIsStablePerDayAndNotTheRawIp() {
++            String id = anonymizer.visitorId("203.0.113.7", "UA", day1);
++            assertThat(id).isEqualTo(anonymizer.visitorId("203.0.113.7", "UA", day1.plusSeconds(3600)))
++                    .doesNotContain("203.0.113.7").hasSize(32);
++            assertThat(anonymizer.visitorId("203.0.113.7", "UA", day1.plusSeconds(86_400))).isNotEqualTo(id);
++            assertThat(anonymizer.visitorId(null, "UA", day1)).isNull();
++        }
++
++        @Test
++        void referrerKeepsHostOnly() {
++            assertThat(ClickAnonymizer.referrerHost("https://News.Example.org/p?email=a@b.c")).isEqualTo("news.example.org");
++            assertThat(ClickAnonymizer.referrerHost("not a url")).isNull();
++            assertThat(ClickAnonymizer.referrerHost(null)).isNull();
++        }
++    }
++}
+--- /dev/null
++++ b/src/test/resources/application-test.yml
+@@ -0,0 +1,8 @@
++spring:
++  datasource:
++    url: jdbc:h2:mem:shortener-${random.uuid};DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE
++
++shortener:
++  base-url: http://sho.rt
++  create-rate-per-minute: 1000
++  async-analytics: false

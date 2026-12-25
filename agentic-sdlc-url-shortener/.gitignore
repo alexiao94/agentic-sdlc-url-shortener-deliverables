@@ -1,0 +1,9 @@
+.env
+target/
+data/
+runs/
+build/
+*.iml
+.idea/
+.vscode/
+repos/

@@ -1,0 +1,594 @@
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1,9 +1,12 @@
+-# API reference (v1.1.0)
++# API reference (v1.2.0)
+ 
+ _Generated from the controller source by the documentation agent. Do not edit by hand._
+ 
+ | Method | Path | Handler | Description |
+ |---|---|---|---|
++| GET | `/api/v1/blocked-domains` | `BlockedDomainController.list` | Lists blocked destination domains. |
++| POST | `/api/v1/blocked-domains` | `BlockedDomainController.block` | Blocks a domain and all of its subdomains, for new and existing links. |
++| DELETE | `/api/v1/blocked-domains/{domain}` | `BlockedDomainController.unblock` | Removes a domain from the denylist. |
+ | GET | `/healthz` | `HealthController.health` |  |
+ | GET | `/readyz` | `HealthController.ready` |  |
+ | POST | `/api/v1/links` | `LinkController.create` |  |
+@@ -24,6 +27,8 @@
+ | NOT_FOUND | `not_found` |
+ | GONE | `link_expired` |
+ | UNPROCESSABLE_CONTENT | `invalid_expiry` |
++| UNPROCESSABLE_CONTENT | `unsafe_destination` |
++| FORBIDDEN | `destination_blocked` |
+ | SERVICE_UNAVAILABLE | `code_generation_failed` |
+ | UNAUTHORIZED | `unauthorized` |
+ | TOO_MANY_REQUESTS | `rate_limited` |
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -1,5 +1,13 @@
+ # Changelog
+ 
++## 1.2.0 (2026-12-21) - v1.2 - "make links safer and give marketing better insight"
++
++- REQ-24: All v1.1 behaviour and API fields stay unchanged; new stats fields are additive.
++- REQ-20: Operators can block a destination domain (and its subdomains) through the API.
++- REQ-21: Existing links to a newly blocked domain stop redirecting; unblocking restores them.
++- REQ-22: Clicks carrying UTM parameters on the short link are attributed to source, medium and campaign.
++- REQ-23: UTM values are untrusted input; they are normalised to [a-z0-9._-] and capped at 100 characters.
++
+ ## 1.1.0 (2026-12-21) - v1.1 - fix BUG-142 (disabled links keep redirecting) and add link expiry (FEAT-77)
+ 
+ - BUG-142: Disabling a link stops redirects immediately, including links already in the redirect cache.
+--- a/pom.xml
++++ b/pom.xml
+@@ -13,7 +13,7 @@
+ 
+     <groupId>com.acme</groupId>
+     <artifactId>shortener-service</artifactId>
+-    <version>1.1.0</version>
++    <version>1.2.0</version>
+     <name>shortener-service</name>
+     <description>URL shortener: short links, redirects and click analytics</description>
+ 
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/domain/Campaign.java
+@@ -0,0 +1,34 @@
++package com.acme.shortener.domain;
++
++import java.util.Locale;
++import java.util.function.UnaryOperator;
++import java.util.regex.Pattern;
++
++/**
++ * Campaign attribution taken from the UTM parameters on the short link
++ * ({@code /abc123?utm_source=newsletter&utm_campaign=spring}). Values are
++ * untrusted input: they are normalised to a small safe alphabet and capped
++ * at 100 characters before they are stored or shown.
++ */
++public record Campaign(String source, String medium, String campaign) {
++
++    public static final Campaign NONE = new Campaign(null, null, null);
++    static final int MAX_LENGTH = 100;
++    private static final Pattern UNSAFE = Pattern.compile("[^a-z0-9._-]");
++
++    public static Campaign fromQuery(UnaryOperator<String> param) {
++        return new Campaign(clean(param.apply("utm_source")), clean(param.apply("utm_medium")),
++                clean(param.apply("utm_campaign")));
++    }
++
++    static String clean(String raw) {
++        if (raw == null) {
++            return null;
++        }
++        String v = UNSAFE.matcher(raw.strip().toLowerCase(Locale.ROOT).replace(' ', '-')).replaceAll("");
++        if (v.isEmpty()) {
++            return null;
++        }
++        return v.length() > MAX_LENGTH ? v.substring(0, MAX_LENGTH) : v;
++    }
++}
+--- a/src/main/java/com/acme/shortener/domain/LinkStats.java
++++ b/src/main/java/com/acme/shortener/domain/LinkStats.java
+@@ -10,11 +10,16 @@
+         long uniqueVisitors,
+         Instant lastClickedAt,
+         List<DailyClicks> clicksByDay,
+-        List<ReferrerClicks> topReferrers) {
++        List<ReferrerClicks> topReferrers,
++        List<CampaignClicks> campaigns) {
+ 
+     public record DailyClicks(String day, long clicks) {
+     }
+ 
+     public record ReferrerClicks(String referrer, long clicks) {
+     }
++
++    /** Clicks per (source, medium, campaign); "(none)" marks clicks without UTM parameters. */
++    public record CampaignClicks(String source, String medium, String campaign, long clicks) {
++    }
+ }
+--- a/src/main/java/com/acme/shortener/error/ShortenerException.java
++++ b/src/main/java/com/acme/shortener/error/ShortenerException.java
+@@ -62,8 +62,23 @@
+         }
+     }
+ 
++    /** FEAT-82: destination domain is on the operator denylist (at creation). */
++    public static final class UnsafeDestination extends ShortenerException {
++        public UnsafeDestination() {
++            super(HttpStatus.UNPROCESSABLE_CONTENT, "unsafe_destination", "Destination domain is blocked");
++        }
++    }
++
++    /** FEAT-82: an existing link whose destination was blocked after it was created. */
++    public static final class DestinationBlocked extends ShortenerException {
++        public DestinationBlocked(String code) {
++            super(HttpStatus.FORBIDDEN, "destination_blocked", "Link '" + code + "' points to a blocked domain");
++        }
++    }
++
+     public static final class CodeSpaceExhausted extends ShortenerException {
+ 
++
+         public CodeSpaceExhausted() {
+             super(HttpStatus.SERVICE_UNAVAILABLE, "code_generation_failed", "Could not allocate a unique code; retry");
+         }
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/repository/BlockedDomainRepository.java
+@@ -0,0 +1,42 @@
++package com.acme.shortener.repository;
++
++import java.sql.Timestamp;
++import java.time.Instant;
++import java.util.List;
++
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.stereotype.Repository;
++import org.springframework.transaction.annotation.Transactional;
++
++@Repository
++public class BlockedDomainRepository {
++
++    public record BlockedDomain(String domain, String reason, Instant createdAt) {
++    }
++
++    private final JdbcTemplate jdbc;
++
++    public BlockedDomainRepository(JdbcTemplate jdbc) {
++        this.jdbc = jdbc;
++    }
++
++    public List<BlockedDomain> findAll() {
++        return jdbc.query("SELECT domain, reason, created_at FROM blocked_domains ORDER BY domain",
++                (rs, i) -> new BlockedDomain(rs.getString("domain"), rs.getString("reason"),
++                        rs.getTimestamp("created_at").toInstant()));
++    }
++
++    @Transactional
++    public BlockedDomain upsert(String domain, String reason, Instant at) {
++        int updated = jdbc.update("UPDATE blocked_domains SET reason = ? WHERE domain = ?", reason, domain);
++        if (updated == 0) {
++            jdbc.update("INSERT INTO blocked_domains (domain, reason, created_at) VALUES (?, ?, ?)",
++                    domain, reason, Timestamp.from(at));
++        }
++        return new BlockedDomain(domain, reason, at);
++    }
++
++    public boolean delete(String domain) {
++        return jdbc.update("DELETE FROM blocked_domains WHERE domain = ?", domain) == 1;
++    }
++}
+--- a/src/main/java/com/acme/shortener/repository/LinkRepository.java
++++ b/src/main/java/com/acme/shortener/repository/LinkRepository.java
+@@ -9,6 +9,7 @@
+ import java.util.List;
+ import java.util.Optional;
+ 
++import com.acme.shortener.domain.Campaign;
+ import com.acme.shortener.domain.Link;
+ import com.acme.shortener.domain.LinkStats;
+ import org.springframework.dao.DuplicateKeyException;
+@@ -56,10 +57,12 @@
+                 + "WHERE code = ? AND max_clicks IS NOT NULL AND capped_clicks < max_clicks", code) == 1;
+     }
+ 
+-    public void recordClick(String code, Instant at, String referrerHost, String visitorId) {
++    public void recordClick(String code, Instant at, String referrerHost, String visitorId, Campaign campaign) {
+         LocalDate day = at.atZone(ZoneOffset.UTC).toLocalDate();
+-        jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id) VALUES (?, ?, ?, ?, ?)",
+-                code, Timestamp.from(at), java.sql.Date.valueOf(day), referrerHost, visitorId);
++        jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id, utm_source, utm_medium, "
++                        + "utm_campaign) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
++                code, Timestamp.from(at), java.sql.Date.valueOf(day), referrerHost, visitorId,
++                campaign.source(), campaign.medium(), campaign.campaign());
+     }
+ 
+     @Transactional(readOnly = true)
+@@ -76,12 +79,20 @@
+                         + "GROUP BY COALESCE(referrer_host, '(direct)') ORDER BY n DESC, host FETCH FIRST 10 ROWS ONLY",
+                 (rs, i) -> new LinkStats.ReferrerClicks(rs.getString("host"), rs.getLong("n")),
+                 code);
++        List<LinkStats.CampaignClicks> campaigns = jdbc.query(
++                "SELECT COALESCE(utm_source, '(none)') AS src, COALESCE(utm_medium, '(none)') AS med, "
++                        + "COALESCE(utm_campaign, '(none)') AS cmp, COUNT(*) AS n FROM clicks WHERE code = ? "
++                        + "GROUP BY COALESCE(utm_source, '(none)'), COALESCE(utm_medium, '(none)'), "
++                        + "COALESCE(utm_campaign, '(none)') ORDER BY n DESC, src, cmp FETCH FIRST 20 ROWS ONLY",
++                (rs, i) -> new LinkStats.CampaignClicks(rs.getString("src"), rs.getString("med"),
++                        rs.getString("cmp"), rs.getLong("n")),
++                code);
+         Object last = totals.get("LAST_AT");
+         return new LinkStats(code,
+                 ((Number) totals.get("TOTAL")).longValue(),
+                 ((Number) totals.get("UNIQUES")).longValue(),
+                 last == null ? null : ((Timestamp) last).toInstant(),
+-                byDay, referrers);
++                byDay, referrers, campaigns);
+     }
+ 
+     private static Link mapLink(ResultSet rs, int row) throws SQLException {
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/service/BlockedDomainService.java
+@@ -0,0 +1,81 @@
++package com.acme.shortener.service;
++
++import java.net.URI;
++import java.time.Clock;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.regex.Pattern;
++
++import com.acme.shortener.error.ShortenerException;
++import com.acme.shortener.repository.BlockedDomainRepository;
++import com.acme.shortener.repository.BlockedDomainRepository.BlockedDomain;
++import org.springframework.stereotype.Service;
++
++/**
++ * Operator-managed denylist of destination domains (FEAT-82). A blocked
++ * domain also blocks all its subdomains. The set is held in memory so the
++ * redirect path pays a hash lookup, not a query; it is loaded at start-up and
++ * updated on every change. Multi-instance deployments need a refresh
++ * mechanism (recorded as a risk).
++ */
++@Service
++public class BlockedDomainService {
++
++    private static final Pattern DOMAIN = Pattern.compile("^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$");
++
++    private final BlockedDomainRepository repository;
++    private final Clock clock;
++    private final Set<String> blocked = ConcurrentHashMap.newKeySet();
++
++    public BlockedDomainService(BlockedDomainRepository repository, Clock clock) {
++        this.repository = repository;
++        this.clock = clock;
++        repository.findAll().forEach(d -> blocked.add(d.domain()));
++    }
++
++    public BlockedDomain block(String domain, String reason) {
++        String d = normalise(domain);
++        BlockedDomain saved = repository.upsert(d, reason, clock.instant());
++        blocked.add(d);
++        return saved;
++    }
++
++    public void unblock(String domain) {
++        String d = normalise(domain);
++        if (!repository.delete(d)) {
++            throw new ShortenerException.NotFound(d);
++        }
++        blocked.remove(d);
++    }
++
++    public List<BlockedDomain> list() {
++        return repository.findAll();
++    }
++
++    /** True when the URL's host, or any parent domain of it, is on the denylist. */
++    public boolean isBlockedUrl(String url) {
++        String host = URI.create(url).getHost();
++        if (host == null || blocked.isEmpty()) {
++            return false;
++        }
++        for (String h = host.toLowerCase(Locale.ROOT); h.contains("."); h = h.substring(h.indexOf('.') + 1)) {
++            if (blocked.contains(h)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    static String normalise(String domain) {
++        String d = domain == null ? "" : domain.strip().toLowerCase(Locale.ROOT);
++        if (d.endsWith(".")) {
++            d = d.substring(0, d.length() - 1);
++        }
++        if (!DOMAIN.matcher(d).matches()) {
++            throw new ShortenerException.InvalidUrl("'" + domain + "' is not a valid domain name");
++        }
++        return d;
++    }
++}
+--- a/src/main/java/com/acme/shortener/service/ClickRecorder.java
++++ b/src/main/java/com/acme/shortener/service/ClickRecorder.java
+@@ -10,6 +10,7 @@
+ import java.util.concurrent.atomic.AtomicLong;
+ 
+ import com.acme.shortener.config.ShortenerProperties;
++import com.acme.shortener.domain.Campaign;
+ import com.acme.shortener.repository.LinkRepository;
+ import jakarta.annotation.PreDestroy;
+ import org.slf4j.Logger;
+@@ -45,11 +46,15 @@
+     }
+ 
+     public void record(String code, String ip, String userAgent, String referer) {
++        record(code, ip, userAgent, referer, Campaign.NONE);
++    }
++
++    public void record(String code, String ip, String userAgent, String referer, Campaign campaign) {
+         Instant now = clock.instant();
+         Runnable write = () -> {
+             try {
+                 repository.recordClick(code, now, ClickAnonymizer.referrerHost(referer),
+-                        anonymizer.visitorId(ip, userAgent, now));
++                        anonymizer.visitorId(ip, userAgent, now), campaign);
+             } catch (RuntimeException e) {
+                 log.error("click_record_failed code={}", code, e);
+             }
+--- a/src/main/java/com/acme/shortener/service/LinkService.java
++++ b/src/main/java/com/acme/shortener/service/LinkService.java
+@@ -23,8 +23,11 @@
+     private final ShortenerProperties props;
+     private final Clock clock;
+     private final LruCache<String, Link> cache;
++    private final BlockedDomainService denylist;
+ 
+-    public LinkService(LinkRepository repository, CodeGenerator codes, ShortenerProperties props, Clock clock) {
++    public LinkService(LinkRepository repository, CodeGenerator codes, ShortenerProperties props, Clock clock,
++                       BlockedDomainService denylist) {
++        this.denylist = denylist;
+         this.repository = repository;
+         this.codes = codes;
+         this.props = props;
+@@ -46,6 +49,9 @@
+ 
+     public Link create(String url, String customAlias, Instant expiresAt, Long maxClicks) {
+         String clean = UrlValidator.validateUrl(url, props.maxUrlLength(), props.ownHost(), props.blockPrivateHosts());
++        if (denylist.isBlockedUrl(clean)) {
++            throw new ShortenerException.UnsafeDestination();
++        }
+         var now = clock.instant();
+         if (expiresAt != null && !expiresAt.isAfter(now)) {
+             throw new ShortenerException.InvalidExpiry("expiresAt must be in the future");
+@@ -91,6 +97,9 @@
+         if (link == null || link.disabled()) {
+             throw new ShortenerException.NotFound(code);
+         }
++        if (denylist.isBlockedUrl(link.url())) {
++            throw new ShortenerException.DestinationBlocked(code);
++        }
+         if (link.expiresAt() != null && !clock.instant().isBefore(link.expiresAt())) {
+             throw new ShortenerException.Expired(code);
+         }
+--- /dev/null
++++ b/src/main/java/com/acme/shortener/web/BlockedDomainController.java
+@@ -0,0 +1,59 @@
++package com.acme.shortener.web;
++
++import java.util.List;
++
++import com.acme.shortener.repository.BlockedDomainRepository.BlockedDomain;
++import com.acme.shortener.service.BlockedDomainService;
++import jakarta.validation.Valid;
++import jakarta.validation.constraints.NotBlank;
++import jakarta.validation.constraints.Size;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.DeleteMapping;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestBody;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RestController;
++
++/** Operator API for the destination denylist (behind the API-key interceptor like all of /api/**). */
++@RestController
++@RequestMapping("/api/v1/blocked-domains")
++public class BlockedDomainController {
++
++    private static final Logger log = LoggerFactory.getLogger(BlockedDomainController.class);
++
++    public record BlockDomainRequest(@NotBlank @Size(max = 253) String domain, @NotBlank @Size(max = 500) String reason) {
++    }
++
++    private final BlockedDomainService service;
++
++    public BlockedDomainController(BlockedDomainService service) {
++        this.service = service;
++    }
++
++    /** Lists blocked destination domains. */
++    @GetMapping
++    public List<BlockedDomain> list() {
++        return service.list();
++    }
++
++    /** Blocks a domain and all of its subdomains, for new and existing links. */
++    @PostMapping
++    public ResponseEntity<BlockedDomain> block(@Valid @RequestBody BlockDomainRequest body) {
++        BlockedDomain d = service.block(body.domain(), body.reason());
++        log.info("domain_blocked domain={}", d.domain());
++        return ResponseEntity.status(HttpStatus.CREATED).body(d);
++    }
++
++    /** Removes a domain from the denylist. */
++    @DeleteMapping("/{domain}")
++    public ResponseEntity<Void> unblock(@PathVariable String domain) {
++        service.unblock(domain);
++        log.info("domain_unblocked domain={}", domain);
++        return ResponseEntity.noContent().build();
++    }
++}
+--- a/src/main/java/com/acme/shortener/web/RedirectController.java
++++ b/src/main/java/com/acme/shortener/web/RedirectController.java
+@@ -2,6 +2,7 @@
+ 
+ import java.net.URI;
+ 
++import com.acme.shortener.domain.Campaign;
+ import com.acme.shortener.domain.Link;
+ import com.acme.shortener.service.ClickRecorder;
+ import com.acme.shortener.service.LinkService;
+@@ -29,12 +30,13 @@
+     /**
+      * 302 rather than 301: browsers must not cache the hop, so every click is
+      * counted and a link can still be disabled after it has been shared.
++     * UTM parameters on the short link attribute the click to a campaign.
+      */
+     @GetMapping("/{code:[A-Za-z0-9_-]{3,32}}")
+     public ResponseEntity<Void> redirect(@PathVariable String code, HttpServletRequest request) {
+         Link link = service.resolve(code);
+         clicks.record(code, request.getRemoteAddr(), request.getHeader(HttpHeaders.USER_AGENT),
+-                request.getHeader(HttpHeaders.REFERER));
++                request.getHeader(HttpHeaders.REFERER), Campaign.fromQuery(request::getParameter));
+         return ResponseEntity.status(HttpStatus.FOUND)
+                 .location(URI.create(link.url()))
+                 .cacheControl(CacheControl.noStore().cachePrivate())
+--- /dev/null
++++ b/src/main/resources/db/migration/V3__campaigns_and_denylist.sql
+@@ -0,0 +1,11 @@
++-- FEAT-81 campaign attribution and FEAT-82 destination denylist. Additive only.
++ALTER TABLE clicks ADD COLUMN utm_source VARCHAR(100);
++ALTER TABLE clicks ADD COLUMN utm_medium VARCHAR(100);
++ALTER TABLE clicks ADD COLUMN utm_campaign VARCHAR(100);
++CREATE INDEX idx_clicks_code_campaign ON clicks (code, utm_campaign);
++
++CREATE TABLE blocked_domains (
++    domain      VARCHAR(253)  NOT NULL PRIMARY KEY,
++    reason      VARCHAR(500)  NOT NULL,
++    created_at  TIMESTAMP     NOT NULL
++);
+--- /dev/null
++++ b/src/test/java/com/acme/shortener/CampaignAndDenylistIntegrationTest.java
+@@ -0,0 +1,106 @@
++package com.acme.shortener;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import java.util.Map;
++
++import com.acme.shortener.domain.Campaign;
++import com.jayway.jsonpath.JsonPath;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.http.MediaType;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++import org.springframework.web.context.WebApplicationContext;
++
++/** FEAT-81 campaign attribution and FEAT-82 destination denylist. */
++@SpringBootTest
++@ActiveProfiles("test")
++class CampaignAndDenylistIntegrationTest {
++
++    @Autowired
++    WebApplicationContext context;
++    MockMvc mvc;
++
++    @BeforeEach
++    void setUp() {
++        mvc = MockMvcBuilders.webAppContextSetup(context).build();
++    }
++
++    String createLink(String url) throws Exception {
++        String body = mvc.perform(post("/api/v1/links").contentType(MediaType.APPLICATION_JSON)
++                        .content("{\"url\":\"" + url + "\"}"))
++                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
++        return JsonPath.read(body, "$.code");
++    }
++
++    void blockDomain(String domain) throws Exception {
++        mvc.perform(post("/api/v1/blocked-domains").contentType(MediaType.APPLICATION_JSON)
++                        .content("{\"domain\":\"" + domain + "\",\"reason\":\"phishing report\"}"))
++                .andExpect(status().isCreated());
++    }
++
++    @Test
++    void clicksAreAttributedToCampaigns() throws Exception {
++        String code = createLink("https://shop.example.com/spring");
++        mvc.perform(get("/" + code).param("utm_source", "newsletter").param("utm_medium", "email")
++                .param("utm_campaign", "Spring Sale")).andExpect(status().isFound());
++        mvc.perform(get("/" + code).param("utm_source", "Newsletter").param("utm_medium", "email")
++                .param("utm_campaign", "spring-sale")); // same campaign after normalisation
++        mvc.perform(get("/" + code).param("utm_source", "twitter"));
++        mvc.perform(get("/" + code));
++        mvc.perform(get("/api/v1/links/" + code + "/stats"))
++                .andExpect(jsonPath("$.totalClicks").value(4))
++                .andExpect(jsonPath("$.campaigns[0].source").value("newsletter"))
++                .andExpect(jsonPath("$.campaigns[0].campaign").value("spring-sale"))
++                .andExpect(jsonPath("$.campaigns[0].clicks").value(2))
++                .andExpect(jsonPath("$.campaigns.length()").value(3));
++    }
++
++    @Test
++    void utmValuesAreSanitisedAndCapped() {
++        Map<String, String> q = Map.of("utm_source", "<script>alert(1)</script>", "utm_campaign", "x".repeat(500));
++        Campaign c = Campaign.fromQuery(q::get);
++        assertThat(c.source()).isEqualTo("scriptalert1script");
++        assertThat(c.campaign()).hasSize(100);
++        assertThat(c.medium()).isNull();
++    }
++
++    @Test
++    void blockedDomainIsRejectedAtCreation() throws Exception {
++        blockDomain("evil.example");
++        mvc.perform(post("/api/v1/links").contentType(MediaType.APPLICATION_JSON)
++                        .content("{\"url\":\"https://login.evil.example/account\"}"))
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("unsafe_destination"));
++    }
++
++    @Test
++    void existingLinksStopRedirectingWhenTheirDomainIsBlocked() throws Exception {
++        String code = createLink("https://promo.later-bad.example/offer");
++        mvc.perform(get("/" + code)).andExpect(status().isFound());
++        blockDomain("later-bad.example");
++        mvc.perform(get("/" + code)).andExpect(status().isForbidden())
++                .andExpect(jsonPath("$.error.code").value("destination_blocked"));
++        mvc.perform(delete("/api/v1/blocked-domains/later-bad.example")).andExpect(status().isNoContent());
++        mvc.perform(get("/" + code)).andExpect(status().isFound());
++    }
++
++    @Test
++    void invalidDomainIsRejected() throws Exception {
++        mvc.perform(post("/api/v1/blocked-domains").contentType(MediaType.APPLICATION_JSON)
++                        .content("{\"domain\":\"not a domain\",\"reason\":\"x\"}"))
++                .andExpect(status().isUnprocessableContent());
++        mvc.perform(post("/api/v1/blocked-domains").contentType(MediaType.APPLICATION_JSON)
++                        .content("{\"domain\":\"\",\"reason\":\"x\"}"))
++                .andExpect(status().isUnprocessableContent());
++    }
++}
+--- a/src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
++++ b/src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
+@@ -130,6 +130,6 @@
+         mvc.perform(get("/healthz")).andExpect(jsonPath("$.status").value("ok"));
+         mvc.perform(get("/readyz")).andExpect(status().isOk())
+                 .andExpect(jsonPath("$.status").value("ready"))
+-                .andExpect(jsonPath("$.schemaVersion").value(2));
++                .andExpect(jsonPath("$.schemaVersion").value(3));
+     }
+ }

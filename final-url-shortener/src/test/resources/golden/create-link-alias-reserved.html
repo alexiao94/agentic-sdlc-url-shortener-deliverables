@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create a short link - URL shortener</title>
+<link rel="stylesheet" href="/app/assets/app.css">
+<script src="/app/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<p class="brand">URL shortener</p>
+<div class="account-actions"><a id="change-password-link" href="/app/password">Change password</a><form class="sign-out" method="post" action="/app/logout"><input type="hidden" name="_csrf" value="tok&amp;&lt;en&quot;&#39;1"><button type="submit" class="button-secondary">Sign out</button></form></div>
+</header>
+<main id="main" tabindex="-1">
+<h1>Create a short link</h1>
+<form method="post" action="/app/links/new" class="form" novalidate>
+<input type="hidden" name="_csrf" value="tok&amp;&lt;en&quot;&#39;1">
+<div class="field">
+<label for="targetUrl">Target URL (required)</label>
+<p id="targetUrl-hint" class="hint">The full address to send visitors to, starting with http:// or https://.</p>
+<input id="targetUrl" name="targetUrl" type="url" value="https://example.com/" required autocomplete="off" spellcheck="false" aria-describedby="targetUrl-hint">
+</div>
+<div class="field">
+<label for="alias">Custom alias (optional)</label>
+<p id="alias-hint" class="hint">3 to 32 letters, digits, &#39;-&#39; or &#39;_&#39;. Leave empty for a generated code.</p>
+<p id="alias-error" class="error" role="alert">This alias is reserved</p>
+<input id="alias" name="alias" type="text" value="api" autocomplete="off" spellcheck="false" aria-describedby="alias-hint alias-error" aria-invalid="true">
+</div>
+<div class="field">
+<label for="expiresAt">Expiry date and time, UTC (optional)</label>
+<p id="expiresAt-hint" class="hint">Interpreted as UTC. Leave empty for a link that never expires.</p>
+<input id="expiresAt" name="expiresAt" type="datetime-local" value="" aria-describedby="expiresAt-hint">
+</div>
+<button type="submit">Create link</button>
+</form>
+</main>
+</body>
+</html>

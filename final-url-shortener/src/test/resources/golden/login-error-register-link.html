@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - URL shortener</title>
+<link rel="stylesheet" href="/app/assets/app.css">
+<script src="/app/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<p class="brand">URL shortener</p>
+</header>
+<main id="main" tabindex="-1">
+<h1>Sign in</h1>
+<form method="post" action="/app/login" class="form">
+<input type="hidden" name="_csrf" value="tok&amp;&lt;en&quot;&#39;1">
+<div class="field">
+<label for="email">E-mail address</label>
+<input id="email" name="email" type="email" autocomplete="username" spellcheck="false" required>
+</div>
+<div class="field">
+<label for="password">Password</label>
+<p id="password-error" class="error" role="alert">Invalid e-mail or password</p>
+<input id="password" name="password" type="password" autocomplete="current-password" spellcheck="false" required aria-invalid="true" aria-describedby="password-error">
+</div>
+<button type="submit">Sign in</button>
+</form>
+<p><a id="register-link" href="/app/register">Create an account</a></p>
+</main>
+</body>
+</html>

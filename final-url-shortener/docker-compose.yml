@@ -1,0 +1,58 @@
+# The service with PostgreSQL and Redis. Settings come from .env next to this file (see .env.example).
+#
+#   docker compose up -d --build                  # build this checkout
+#   docker compose pull shortener && docker compose up -d   # or run the released image (SHORTENER_IMAGE)
+name: shortener-service
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shortener
+      POSTGRES_USER: shortener
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shortener-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shortener -d shortener"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # Append-only file: queued click events (Redis Stream) survive a Redis restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  shortener:
+    build:
+      context: .
+      args:
+        TITLE: shortener-service
+    # Released images: ghcr.io/alexiao94/shortener-service:<version>, published by the deploy workflow.
+    image: ${SHORTENER_IMAGE:-shortener-service:local}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/shortener
+      SPRING_DATASOURCE_USERNAME: shortener
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-shortener-local}
+      SPRING_DATA_REDIS_HOST: redis
+      SHORTENER_BASE_URL: ${SHORTENER_BASE_URL:-http://localhost:8080}
+      # No defaults on purpose: the service refuses to start without its secrets (set them in .env).
+      SHORTENER_ANALYTICS_SECRET: ${SHORTENER_ANALYTICS_SECRET:-}
+      SHORTENER_API_KEY_PEPPER: ${SHORTENER_API_KEY_PEPPER:-}
+      SHORTENER_BOOTSTRAP_API_KEY: ${SHORTENER_BOOTSTRAP_API_KEY:-}
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:

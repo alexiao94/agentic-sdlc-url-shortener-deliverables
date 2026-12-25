@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- Aggregator only: `mvn verify` here builds and tests both modules. -->
+    <groupId>com.acme</groupId>
+    <artifactId>agentic-url-shortener</artifactId>
+    <version>1.0.0</version>
+    <packaging>pom</packaging>
+
+    <modules>
+        <!-- The governed agentic SDLC orchestrator. -->
+        <module>orchestrator</module>
+    </modules>
+
+    <profiles>
+        <!-- The product, built and promoted into shortener-service/ by the orchestrator. Included only
+             once it exists, so a clean checkout (or a fresh start) still builds. -->
+        <profile>
+            <id>shortener-service</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/shortener-service/pom.xml</exists>
+                </file>
+            </activation>
+            <modules>
+                <module>shortener-service</module>
+            </modules>
+        </profile>
+    </profiles>
+</project>

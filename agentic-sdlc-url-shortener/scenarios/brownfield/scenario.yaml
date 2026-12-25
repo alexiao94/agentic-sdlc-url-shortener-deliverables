@@ -1,0 +1,296 @@
+# BROWNFIELD: bug fix + enhancement on the existing v1 codebase.
+#
+# Shows: codebase reasoning on real source (impact analysis), a reviewer
+# AMENDMENT that re-opens an upstream stage and triggers dynamic re-planning
+# (every stage that consumed the old spec is detected as stale and re-run),
+# a change-control guardrail BLOCK (attempt 1 edits a released migration,
+# fault injection) with bounded retry, schema-change approval, and promotion
+# guarded by optimistic concurrency on the target.
+id: brownfield
+type: brownfield
+title: v1.1 - fix BUG-142 (disabled links keep redirecting) and add link expiry (FEAT-77)
+baseline: target
+conventions: ../conventions.md
+
+requirement: |
+  BUG-142 (support ticket): after a link is disabled through the API it keeps redirecting for a while,
+  sometimes for hours. Disabling must take effect immediately.
+  FEAT-77 (marketing): campaign links should be able to expire. When creating a link, a client may set an
+  expiry time and/or a maximum number of clicks. Once a link has expired it must stop redirecting,
+  but it must remain visible in the management API together with its status. Existing links and
+  clients of the v1.0 API must keep working unchanged.
+
+autonomy:
+  maxStageExecutions: 30
+  maxWallClockSeconds: 7200
+  retryBackoffMillis: 200
+  maxChangedLines: 600
+  writeScopes:
+    implementer: ["pom.xml", "src/**"]
+    tech-writer: ["docs/**"]
+
+stages:
+  - id: requirements
+    agent: requirements-analyst
+    exitGates: [spec_complete, no_open_questions]
+    approval: ALWAYS
+    onFailure:
+      insertBefore: { id: clarification, agent: clarifier, approval: ALWAYS }
+      maxCycles: 1
+  - id: impact
+    agent: impact-analyzer
+    dependsOn: [requirements]
+    exitGates: ["artifact:impact"]
+  - id: design
+    agent: architect
+    dependsOn: [impact]
+    exitGates: [design_covers_spec]
+    approval: ALWAYS
+    risk: HIGH
+  - id: test-plan
+    agent: test-planner
+    dependsOn: [impact]
+    exitGates: ["artifact:testPlan"]
+  - id: implement
+    agent: implementer
+    dependsOn: [design, test-plan]
+    exitGates: [build_compiles]
+    approval: ON_HIGH_IMPACT
+    maxAttempts: 3
+    timeoutSeconds: 2700
+  - id: verify
+    agent: test-engineer
+    dependsOn: [implement]
+    exitGates: [tests_passed, acceptance_verified]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: security
+    agent: security-reviewer
+    dependsOn: [implement]
+    exitGates: [no_blocking_findings]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: docs
+    agent: tech-writer
+    dependsOn: [implement]
+    exitGates: ["artifact:docs"]
+  - id: release
+    agent: release-manager
+    dependsOn: [verify, security, docs]
+    entryGates: [tests_passed, no_blocking_findings]
+    exitGates: [release_ready]
+    approval: ALWAYS
+    risk: HIGH
+
+approvals:
+  decisions:
+    requirements:
+      - { decision: APPROVE, approver: priya.pm, comment: "Matches BUG-142 and FEAT-77." }
+      - { decision: APPROVE, approver: priya.pm, comment: "Re-approved with AMD-1 (410 Gone)." }
+    design:
+      - decision: AMEND
+        approver: marcus.techlead
+        reopen: requirements
+        amendment: "Redirecting an expired link must return 410 Gone with error code link_expired, not 404, so clients and support can tell expired links from unknown ones."
+        comment: "Design is fine, but the spec treats expired links as not found. Amending the requirement, not the design."
+      - { decision: APPROVE, approver: marcus.techlead, comment: "Amended design covers AMD-1 via the new Expired error." }
+    implement:
+      - { decision: APPROVE, approver: dana.dba, comment: "V2 is additive and nullable; v1.0 stays compatible, no down-migration needed." }
+    release:
+      - { decision: APPROVE, approver: sam.release, comment: "Promote v1.1.0. Rollback = redeploy 1.0.0." }
+
+  # Pre-authorised decisions for when the recorded ones above are used up. Live runs make a variable
+  # number of attempts; each standing decision is attributed to its owner and marked in the audit.
+  standing:
+    clarification: { decision: APPROVE, approver: priya.pm, comment: "Use the recommended options." }
+    requirements: { decision: APPROVE, approver: priya.pm, comment: "Spec reviewed." }
+    design: { decision: APPROVE, approver: marcus.techlead, comment: "Design reviewed." }
+    implement: { decision: APPROVE, approver: dana.dba, comment: "Schema and build changes reviewed." }
+
+# Replay fixtures: recorded, reviewed agent outputs. Used by --offline runs, as the fallback when a live
+# agent is unavailable, and by the tests. Attempts marked faultInjection demonstrate recovery.
+replay:
+  requirements:
+    spec:
+      keywords: [disable, cache, resolve, redirect, expir]
+      requirements:
+        - id: BUG-142
+          type: defect
+          priority: must
+          statement: Disabling a link stops redirects immediately, including links already in the redirect cache.
+          acceptance:
+            - After DELETE /api/v1/links/{code}, GET /{code} returns 404 even if it was just redirected
+        - id: REQ-10
+          type: functional
+          priority: must
+          statement: A link may be created with an optional expiresAt instant, which must be in the future.
+          acceptance:
+            - After expiresAt, GET /{code} no longer redirects
+            - expiresAt in the past returns 422 invalid_expiry
+        - id: REQ-11
+          type: functional
+          priority: must
+          statement: A link may be created with an optional maxClicks cap; once reached the link stops redirecting.
+          acceptance:
+            - With maxClicks=2 the third GET /{code} no longer redirects, also under concurrent requests
+        - id: REQ-12
+          type: functional
+          priority: must
+          statement: The management API shows lifecycle status (ACTIVE, DISABLED, EXPIRED), expiresAt, maxClicks and clicks remaining.
+          acceptance:
+            - GET /api/v1/links/{code} returns status EXPIRED for an expired link
+        - id: REQ-13
+          type: compatibility
+          priority: must
+          statement: v1.0 clients and existing links are unaffected; the schema change is additive.
+          acceptance:
+            - All v1.0 API tests still pass; existing links have no expiry
+      nonFunctional:
+        - { id: NFR-5, statement: "Uncapped links add no write to the redirect path", target: "0 extra statements per redirect for links without maxClicks", verification: "code review of LinkService.resolve" }
+        - { id: NFR-6, statement: "Rollback without data loss", target: "previous version runs on the new schema", verification: "additive nullable migration (DBA review)" }
+      assumptions:
+        - Expiry is evaluated against server time (UTC); clock skew between instances is under a second.
+        - Cache invalidation is per instance; multi-instance deployments need a short cache TTL or a shared cache (recorded as a risk).
+      outOfScope:
+        - Re-activating an expired link
+        - Notifying link owners before expiry
+
+  design:
+    components:
+      - { name: "Flyway V2__link_expiry", responsibility: "Add nullable expires_at, max_clicks and capped_clicks", realizes: [REQ-10, REQ-11, REQ-13] }
+      - { name: "Link (domain)", responsibility: "Lifecycle status derived from disabled/expiry/cap", realizes: [REQ-12] }
+      - { name: "LinkService.resolve", responsibility: "Expiry check on every redirect; atomic conditional increment for capped links", realizes: [REQ-10, REQ-11] }
+      - { name: "LinkService.delete", responsibility: "Invalidate the redirect cache entry on disable", realizes: [BUG-142] }
+      - { name: "ShortenerException.Expired", responsibility: "410 Gone / link_expired", realizes: [AMD-1] }
+      - { name: "CreateLinkRequest / LinkResponse", responsibility: "Optional expiresAt, maxClicks; additive status fields", realizes: [REQ-10, REQ-11, REQ-12, REQ-13] }
+    apiContract:
+      - "POST /api/v1/links adds optional expiresAt (ISO-8601) and maxClicks (>=1); 422 invalid_expiry"
+      - "LinkResponse adds status, expiresAt, maxClicks, clicksRemaining (additive; v1 fields unchanged)"
+      - "GET /{code} on an expired link: see AMD-1 when present"
+    dataModel:
+      - "links + expires_at TIMESTAMP NULL, max_clicks BIGINT NULL, capped_clicks BIGINT NOT NULL DEFAULT 0"
+    decisions:
+      - topic: Enforcing maxClicks
+        choice: "UPDATE ... SET capped_clicks = capped_clicks + 1 WHERE code = ? AND capped_clicks < max_clicks"
+        rationale: Atomic in the database, so concurrent redirects cannot overshoot; only capped links pay the write
+        alternatives: ["COUNT(*) on clicks per redirect (slow, racy)", "Count in the async click recorder (cap would overshoot)"]
+      - topic: Expiry check placement
+        choice: Check expiresAt against the clock on every redirect, after the cache lookup
+        rationale: A cached entry can never outlive its expiry; no cache TTL coupling
+        alternatives: ["Scheduled job flipping a status column (lag, extra moving part)"]
+      - topic: BUG-142 root cause fix
+        choice: Invalidate the cache entry in LinkService.delete
+        rationale: Root cause is a missing invalidation; disabling the cache would trade the bug for latency
+        alternatives: ["Remove the cache", "Short TTL only (bug persists for TTL)"]
+    risks:
+      - { risk: "Other instances keep a stale cache entry after disable (multi-instance)", likelihood: medium, impact: medium, mitigation: "Single instance today; add cache TTL or pub/sub invalidation before scale-out" }
+      - { risk: "Clients relying on 404 for dead links", likelihood: low, impact: low, mitigation: "410 only for links that set expiry (new feature); documented in API.md and CHANGELOG" }
+      - { risk: "Migration lock on a large links table", likelihood: low, impact: medium, mitigation: "Nullable ADD COLUMN is metadata-only on PostgreSQL 11+" }
+
+  implement:
+    traceability:
+      BUG-142: ["LinkExpiryIntegrationTest#disabledLinkStopsRedirectingImmediately"]
+      REQ-10: ["LinkExpiryIntegrationTest#linkStopsRedirectingAfterExpiry", "LinkExpiryIntegrationTest#expiresAtMustBeInTheFutureAndMaxClicksPositive"]
+      REQ-11: ["LinkExpiryIntegrationTest#linkStopsRedirectingAfterMaxClicks"]
+      REQ-12: ["LinkExpiryIntegrationTest#linkResponseReportsLifecycleStatus", "LinkExpiryIntegrationTest#linkStopsRedirectingAfterExpiry"]
+      REQ-13: ["LinkApiIntegrationTest#createReturnsShortLink", "LinkApiIntegrationTest#redirectIsCountedInStats", "LinkApiIntegrationTest#healthAndReadiness"]
+      AMD-1: ["LinkExpiryIntegrationTest#linkStopsRedirectingAfterExpiry", "LinkExpiryIntegrationTest#linkStopsRedirectingAfterMaxClicks"]
+    attempts:
+      - note: "Adds expiry columns by editing the released V1 migration"
+        faultInjection: true   # must be blocked by change control (CC-002): released migrations are immutable
+        operations:
+          - op: replace
+            path: src/main/resources/db/migration/V1__create_links_and_clicks.sql
+            find: "    disabled    BOOLEAN       DEFAULT FALSE NOT NULL\n"
+            with: "    disabled    BOOLEAN       DEFAULT FALSE NOT NULL,\n    expires_at  TIMESTAMP,\n    max_clicks  BIGINT\n"
+      - note: "Additive V2 migration, expiry and click cap, BUG-142 cache invalidation, regression tests, v1.1.0"
+        decisions:
+          - topic: Schema evolution
+            choice: New V2 migration instead of editing V1
+            rationale: CC-002 blocked attempt 1; environments that already ran V1 would never apply an edited V1 (checksum mismatch)
+            alternatives: ["Edit V1 (breaks every existing database)"]
+        operations:
+          - { op: replace, path: pom.xml, find: "<version>1.0.0</version>", with: "<version>1.1.0</version>" }
+          - { op: write, path: src/main/resources/db/migration/V2__link_expiry.sql, from: files/V2__link_expiry.sql }
+          - { op: write, path: src/main/java/com/acme/shortener/domain/Link.java, from: files/Link.java }
+          - { op: write, path: src/main/java/com/acme/shortener/web/dto/CreateLinkRequest.java, from: files/CreateLinkRequest.java }
+          - { op: write, path: src/main/java/com/acme/shortener/web/dto/LinkResponse.java, from: files/LinkResponse.java }
+          - { op: write, path: src/main/java/com/acme/shortener/service/LinkService.java, from: files/LinkService.java }
+          - { op: write, path: src/test/java/com/acme/shortener/LinkExpiryIntegrationTest.java, from: files/LinkExpiryIntegrationTest.java }
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: |2
+                  /** @throws DuplicateKeyException if the code is already taken */
+                  public Link insert(String code, String url, Instant createdAt) {
+                      jdbc.update("INSERT INTO links (code, url, created_at) VALUES (?, ?, ?)",
+                              code, url, Timestamp.from(createdAt));
+                      return new Link(code, url, createdAt, false);
+                  }
+            with: |2
+                  /** @throws DuplicateKeyException if the code is already taken */
+                  public Link insert(String code, String url, Instant createdAt, Instant expiresAt, Long maxClicks) {
+                      jdbc.update("INSERT INTO links (code, url, created_at, expires_at, max_clicks) VALUES (?, ?, ?, ?, ?)",
+                              code, url, Timestamp.from(createdAt), expiresAt == null ? null : Timestamp.from(expiresAt), maxClicks);
+                      return new Link(code, url, createdAt, false, expiresAt, maxClicks, 0);
+                  }
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: "\"SELECT code, url, created_at, disabled FROM links WHERE code = ?\""
+            with: "\"SELECT code, url, created_at, disabled, expires_at, max_clicks, capped_clicks FROM links WHERE code = ?\""
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: |2
+                      return jdbc.update("UPDATE links SET disabled = TRUE WHERE code = ? AND disabled = FALSE", code) == 1;
+                  }
+            with: |2
+                      return jdbc.update("UPDATE links SET disabled = TRUE WHERE code = ? AND disabled = FALSE", code) == 1;
+                  }
+
+                  /**
+                   * Atomically consumes one redirect of a capped link.
+                   *
+                   * @return false when the cap is already reached (concurrent callers cannot overshoot it)
+                   */
+                  public boolean consumeCappedClick(String code) {
+                      return jdbc.update("UPDATE links SET capped_clicks = capped_clicks + 1 "
+                              + "WHERE code = ? AND max_clicks IS NOT NULL AND capped_clicks < max_clicks", code) == 1;
+                  }
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: |2
+                      return new Link(rs.getString("code"), rs.getString("url"),
+                              rs.getTimestamp("created_at").toInstant(), rs.getBoolean("disabled"));
+            with: |2
+                      Timestamp expires = rs.getTimestamp("expires_at");
+                      return new Link(rs.getString("code"), rs.getString("url"),
+                              rs.getTimestamp("created_at").toInstant(), rs.getBoolean("disabled"),
+                              expires == null ? null : expires.toInstant(), rs.getObject("max_clicks", Long.class),
+                              rs.getLong("capped_clicks"));
+          - op: replace
+            path: src/main/java/com/acme/shortener/error/ShortenerException.java
+            find: "    public static final class CodeSpaceExhausted extends ShortenerException {"
+            with: |2
+                  /** AMD-1: an expired link is gone, not unknown. */
+                  public static final class Expired extends ShortenerException {
+                      public Expired(String code) {
+                          super(HttpStatus.GONE, "link_expired", "Link '" + code + "' has expired");
+                      }
+                  }
+
+                  public static final class InvalidExpiry extends ShortenerException {
+                      public InvalidExpiry(String message) {
+                          super(HttpStatus.UNPROCESSABLE_CONTENT, "invalid_expiry", message);
+                      }
+                  }
+
+                  public static final class CodeSpaceExhausted extends ShortenerException {
+          - op: replace
+            path: src/main/java/com/acme/shortener/web/LinkController.java
+            find: "Link link = service.create(body.url(), body.customAlias());"
+            with: "Link link = service.create(body.url(), body.customAlias(), body.expiresAt(), body.maxClicks());"
+          - op: replace
+            path: src/main/java/com/acme/shortener/web/LinkController.java
+            find: "return LinkResponse.from(link, service.shortUrl(link.code()));"
+            with: "return LinkResponse.from(link, service.shortUrl(link.code()), service.now());"
+          - op: replace
+            path: src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
+            find: ".andExpect(jsonPath(\"$.schemaVersion\").value(1));"
+            with: ".andExpect(jsonPath(\"$.schemaVersion\").value(2));"

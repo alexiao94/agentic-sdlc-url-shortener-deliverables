@@ -1,0 +1,72 @@
+spring:
+  application:
+    name: shortener-service
+  datasource:
+    hikari:
+      maximum-pool-size: 20
+      connection-timeout: 3000
+  data:
+    redis:
+      timeout: 250ms
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+server:
+  shutdown: graceful
+  forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      # Only trust X-Forwarded-For from the load balancer (private ranges and loopback).
+      internal-proxies: '10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.1[6-9]\.\d{1,3}\.\d{1,3}|172\.2[0-9]\.\d{1,3}\.\d{1,3}|172\.3[0-1]\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0:0:0:0:0:0:0:1|::1'
+
+shortener:
+  base-url: http://localhost:8080
+  # analytics-secret and api-key-pepper are required and have no defaults:
+  # set SHORTENER_ANALYTICS_SECRET and SHORTENER_API_KEY_PEPPER.
+  # Rotating SHORTENER_API_KEY_PEPPER invalidates all keys and resets email uniqueness.
+  web:
+    # Browser sessions of the web interface (/app/**).
+    session-idle-timeout: 30m
+    session-max-lifetime: 8h
+    cookie-secure: true
+  registration:
+    # Self-service registration at /app/register (env SHORTENER_REGISTRATION_ENABLED). Set false to close sign-ups.
+    enabled: true
+    # Registration submissions per client IP per hour (env SHORTENER_REGISTRATION_RATE_LIMIT_PER_HOUR).
+    # The client IP comes from server.tomcat.remoteip.internal-proxies: make sure it covers your load balancer.
+    rate-limit-per-hour: 5
+
+springdoc:
+  # The web interface is not part of the REST API contract.
+  paths-to-exclude: /app/**
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+          additional-path: "server:/healthz"
+        readiness:
+          # Redis is deliberately excluded: the redirect path degrades gracefully without it.
+          include: readinessState,db
+          additional-path: "server:/readyz"
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # Latency histograms (_bucket series) for the SLO/latency dashboards and the NFR-2/NFR-3 checks.
+      percentiles-histogram:
+        "[http.server.requests]": true
+        "[redirect.latency]": true
+
+logging:
+  structured:
+    format:
+      console: ecs

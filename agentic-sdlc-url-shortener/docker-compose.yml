@@ -1,0 +1,90 @@
+# The orchestrator in containers. Settings come from your shell or a .env file next to this one (.env.example).
+# The service it builds lives in its own repository (alexiao94/shortener-service), with its own
+# docker-compose.yml for the service, PostgreSQL and Redis.
+#
+# Build or change the service with the agents:  docker compose run --rm orchestrator build "<request>" --target=/work/build/local/shortener-service
+#   (in a container there is no git or gh, so releases are copied into the folder; the agents' tests use
+#   Testcontainers: add -f docker-compose.yml -f docker-compose.testcontainers.yml)
+# Oversight API for approvals:                 docker compose --profile pipeline up -d orchestrator-api
+# The lightweight offline (replay) build:      docker compose --profile lite up -d --build shortener-lite
+services:
+  # The lightweight build the offline replay produces (embedded H2, in-process cache and rate limiter).
+  shortener-lite:
+    profiles: ["lite"]
+    build:
+      context: .
+      dockerfile: docker/service.Dockerfile
+      args:
+        SERVICE_DIR: ${SERVICE_DIR:-build/replay/shortener-service}
+        SKIP_TESTS: "false"
+    image: shortener-service-lite:latest
+    ports:
+      - "8080:8080"
+    environment:
+      SHORTENER_DB_URL: "jdbc:h2:file:/data/shortener;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE"
+      SHORTENER_BASE_URL: ${SHORTENER_BASE_URL:-http://localhost:8080}
+      SHORTENER_API_KEYS: ${SHORTENER_API_KEYS:-}
+      SHORTENER_ANALYTICS_SECRET: ${SHORTENER_ANALYTICS_SECRET:-change-me-outside-local-dev}
+    volumes:
+      - shortener-lite-data:/data
+
+  orchestrator:
+    profiles: ["pipeline"]
+    build:
+      context: .
+      dockerfile: docker/orchestrator.Dockerfile
+    image: sdlc-orchestrator:latest
+    environment:
+      # Passed through from your shell or .env; never written into an image or file.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GITHUB_MODELS_TOKEN: ${GITHUB_MODELS_TOKEN:-}
+      ORCHESTRATOR_LLM_MODEL: ${ORCHESTRATOR_LLM_MODEL:-claude-opus-5-5}
+      ORCHESTRATOR_LLM_DEFAULT_MODEL: ${ORCHESTRATOR_LLM_DEFAULT_MODEL:-}
+      # No git or gh in the container: releases are copied into the mounted folder.
+      ORCHESTRATOR_RELEASE_MODE: directory
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # an Ollama running on the host (Linux needs this line)
+    volumes:
+      - ./runs:/work/runs
+      - ./build:/work/build
+
+  orchestrator-api:
+    profiles: ["pipeline"]
+    image: sdlc-orchestrator:latest
+    command: ["serve"]
+    environment:
+      SERVER_ADDRESS: 0.0.0.0           # inside the container; published on localhost only
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GITHUB_MODELS_TOKEN: ${GITHUB_MODELS_TOKEN:-}
+      ORCHESTRATOR_LLM_DEFAULT_MODEL: ${ORCHESTRATOR_LLM_DEFAULT_MODEL:-}
+      # No git or gh in the container: releases are copied into the mounted folder.
+      ORCHESTRATOR_RELEASE_MODE: directory
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./runs:/work/runs
+      - ./build:/work/build
+
+  # Optional local model server, for fully offline runs without installing Ollama on the host:
+  #   docker compose --profile ollama up -d ollama
+  #   docker compose exec ollama ollama pull qwen2.5-coder:32b
+  #   then set OLLAMA_BASE_URL=http://ollama:11434/v1 for the orchestrator services.
+  # CPU only as written; for a GPU add a device reservation (see Ollama's Docker docs).
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    environment:
+      # The agents send long prompts (spec, design, code); Ollama's default context is too small for them.
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-32768}
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+
+volumes:
+  shortener-lite-data:
+  ollama-models:

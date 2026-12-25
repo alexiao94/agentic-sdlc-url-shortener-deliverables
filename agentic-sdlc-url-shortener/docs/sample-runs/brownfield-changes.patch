@@ -1,0 +1,462 @@
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1,4 +1,4 @@
+-# API reference (v1.0.0)
++# API reference (v1.1.0)
+ 
+ _Generated from the controller source by the documentation agent. Do not edit by hand._
+ 
+@@ -22,6 +22,8 @@
+ | UNPROCESSABLE_CONTENT | `invalid_alias` |
+ | CONFLICT | `alias_taken` |
+ | NOT_FOUND | `not_found` |
++| GONE | `link_expired` |
++| UNPROCESSABLE_CONTENT | `invalid_expiry` |
+ | SERVICE_UNAVAILABLE | `code_generation_failed` |
+ | UNAUTHORIZED | `unauthorized` |
+ | TOO_MANY_REQUESTS | `rate_limited` |
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -1,5 +1,14 @@
+ # Changelog
+ 
++## 1.1.0 (2026-12-21) - v1.1 - fix BUG-142 (disabled links keep redirecting) and add link expiry (FEAT-77)
++
++- BUG-142: Disabling a link stops redirects immediately, including links already in the redirect cache.
++- REQ-10: A link may be created with an optional expiresAt instant, which must be in the future.
++- REQ-11: A link may be created with an optional maxClicks cap; once reached the link stops redirecting.
++- REQ-12: The management API shows lifecycle status (ACTIVE, DISABLED, EXPIRED), expiresAt, maxClicks and clicks remaining.
++- REQ-13: v1.0 clients and existing links are unaffected; the schema change is additive.
++- AMD-1: Redirecting an expired link must return 410 Gone with error code link_expired, not 404, so clients and support can tell expired links from unknown ones.
++
+ ## 1.0.0 (2026-12-21) - URL shortener v1 - core APIs, analytics and reliability
+ 
+ - REQ-1: Create a short link for an http(s) URL; the service assigns a random 7-character base62 code.
+--- a/pom.xml
++++ b/pom.xml
+@@ -13,7 +13,7 @@
+ 
+     <groupId>com.acme</groupId>
+     <artifactId>shortener-service</artifactId>
+-    <version>1.0.0</version>
++    <version>1.1.0</version>
+     <name>shortener-service</name>
+     <description>URL shortener: short links, redirects and click analytics</description>
+ 
+--- a/src/main/java/com/acme/shortener/domain/Link.java
++++ b/src/main/java/com/acme/shortener/domain/Link.java
+@@ -2,6 +2,32 @@
+ 
+ import java.time.Instant;
+ 
+-/** A short link. Immutable; state changes produce a new row version in storage. */
+-public record Link(String code, String url, Instant createdAt, boolean disabled) {
++/**
++ * A short link. Immutable; state changes produce a new row version in storage.
++ *
++ * @param expiresAt    optional instant after which the link stops redirecting
++ * @param maxClicks    optional cap on redirects
++ * @param cappedClicks redirects consumed so far (maintained only when {@code maxClicks} is set)
++ */
++public record Link(String code, String url, Instant createdAt, boolean disabled, Instant expiresAt, Long maxClicks,
++                   long cappedClicks) {
++
++    public enum Status { ACTIVE, DISABLED, EXPIRED }
++
++    public Status status(Instant now) {
++        if (disabled) {
++            return Status.DISABLED;
++        }
++        if (expiresAt != null && !now.isBefore(expiresAt)) {
++            return Status.EXPIRED;
++        }
++        if (maxClicks != null && cappedClicks >= maxClicks) {
++            return Status.EXPIRED;
++        }
++        return Status.ACTIVE;
++    }
++
++    public Long clicksRemaining() {
++        return maxClicks == null ? null : Math.max(0, maxClicks - cappedClicks);
++    }
+ }
+--- a/src/main/java/com/acme/shortener/error/ShortenerException.java
++++ b/src/main/java/com/acme/shortener/error/ShortenerException.java
+@@ -49,7 +49,21 @@
+         }
+     }
+ 
++    /** AMD-1: an expired link is gone, not unknown. */
++    public static final class Expired extends ShortenerException {
++        public Expired(String code) {
++            super(HttpStatus.GONE, "link_expired", "Link '" + code + "' has expired");
++        }
++    }
++
++    public static final class InvalidExpiry extends ShortenerException {
++        public InvalidExpiry(String message) {
++            super(HttpStatus.UNPROCESSABLE_CONTENT, "invalid_expiry", message);
++        }
++    }
++
+     public static final class CodeSpaceExhausted extends ShortenerException {
++
+         public CodeSpaceExhausted() {
+             super(HttpStatus.SERVICE_UNAVAILABLE, "code_generation_failed", "Could not allocate a unique code; retry");
+         }
+--- a/src/main/java/com/acme/shortener/repository/LinkRepository.java
++++ b/src/main/java/com/acme/shortener/repository/LinkRepository.java
+@@ -30,14 +30,14 @@
+     }
+ 
+     /** @throws DuplicateKeyException if the code is already taken */
+-    public Link insert(String code, String url, Instant createdAt) {
+-        jdbc.update("INSERT INTO links (code, url, created_at) VALUES (?, ?, ?)",
+-                code, url, Timestamp.from(createdAt));
+-        return new Link(code, url, createdAt, false);
++    public Link insert(String code, String url, Instant createdAt, Instant expiresAt, Long maxClicks) {
++        jdbc.update("INSERT INTO links (code, url, created_at, expires_at, max_clicks) VALUES (?, ?, ?, ?, ?)",
++                code, url, Timestamp.from(createdAt), expiresAt == null ? null : Timestamp.from(expiresAt), maxClicks);
++        return new Link(code, url, createdAt, false, expiresAt, maxClicks, 0);
+     }
+ 
+     public Optional<Link> find(String code) {
+-        return jdbc.query("SELECT code, url, created_at, disabled FROM links WHERE code = ?",
++        return jdbc.query("SELECT code, url, created_at, disabled, expires_at, max_clicks, capped_clicks FROM links WHERE code = ?",
+                 LinkRepository::mapLink, code).stream().findFirst();
+     }
+ 
+@@ -46,6 +46,16 @@
+         return jdbc.update("UPDATE links SET disabled = TRUE WHERE code = ? AND disabled = FALSE", code) == 1;
+     }
+ 
++    /**
++     * Atomically consumes one redirect of a capped link.
++     *
++     * @return false when the cap is already reached (concurrent callers cannot overshoot it)
++     */
++    public boolean consumeCappedClick(String code) {
++        return jdbc.update("UPDATE links SET capped_clicks = capped_clicks + 1 "
++                + "WHERE code = ? AND max_clicks IS NOT NULL AND capped_clicks < max_clicks", code) == 1;
++    }
++
+     public void recordClick(String code, Instant at, String referrerHost, String visitorId) {
+         LocalDate day = at.atZone(ZoneOffset.UTC).toLocalDate();
+         jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id) VALUES (?, ?, ?, ?, ?)",
+@@ -75,7 +85,10 @@
+     }
+ 
+     private static Link mapLink(ResultSet rs, int row) throws SQLException {
++        Timestamp expires = rs.getTimestamp("expires_at");
+         return new Link(rs.getString("code"), rs.getString("url"),
+-                rs.getTimestamp("created_at").toInstant(), rs.getBoolean("disabled"));
++                rs.getTimestamp("created_at").toInstant(), rs.getBoolean("disabled"),
++                expires == null ? null : expires.toInstant(), rs.getObject("max_clicks", Long.class),
++                rs.getLong("capped_clicks"));
+     }
+ }
+--- a/src/main/java/com/acme/shortener/service/LinkService.java
++++ b/src/main/java/com/acme/shortener/service/LinkService.java
+@@ -1,6 +1,7 @@
+ package com.acme.shortener.service;
+ 
+ import java.time.Clock;
++import java.time.Instant;
+ 
+ import com.acme.shortener.config.ShortenerProperties;
+ import com.acme.shortener.domain.Link;
+@@ -35,20 +36,34 @@
+         return props.baseUrlNormalized() + "/" + code;
+     }
+ 
++    public Instant now() {
++        return clock.instant();
++    }
++
+     public Link create(String url, String customAlias) {
++        return create(url, customAlias, null, null);
++    }
++
++    public Link create(String url, String customAlias, Instant expiresAt, Long maxClicks) {
+         String clean = UrlValidator.validateUrl(url, props.maxUrlLength(), props.ownHost(), props.blockPrivateHosts());
+         var now = clock.instant();
++        if (expiresAt != null && !expiresAt.isAfter(now)) {
++            throw new ShortenerException.InvalidExpiry("expiresAt must be in the future");
++        }
++        if (maxClicks != null && maxClicks < 1) {
++            throw new ShortenerException.InvalidExpiry("maxClicks must be at least 1");
++        }
+         if (customAlias != null) {
+             String alias = UrlValidator.validateAlias(customAlias);
+             try {
+-                return repository.insert(alias, clean, now);
++                return repository.insert(alias, clean, now, expiresAt, maxClicks);
+             } catch (DuplicateKeyException e) {
+                 throw new ShortenerException.AliasTaken(alias);
+             }
+         }
+         for (int attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+             try {
+-                return repository.insert(codes.next(props.codeLength()), clean, now);
++                return repository.insert(codes.next(props.codeLength()), clean, now, expiresAt, maxClicks);
+             } catch (DuplicateKeyException collision) {
+                 // retry with a fresh random code
+             }
+@@ -60,7 +75,11 @@
+         return repository.find(code).orElseThrow(() -> new ShortenerException.NotFound(code));
+     }
+ 
+-    /** Redirect hot path: cached lookup that only returns active links. */
++    /**
++     * Redirect hot path: cached lookup that only returns active links. Expiry by time is
++     * checked against the clock on every request (a cached entry cannot outlive it); a click
++     * cap is enforced by an atomic conditional update, so concurrent redirects cannot exceed it.
++     */
+     public Link resolve(String code) {
+         Link link = cache.get(code).orElse(null);
+         if (link == null) {
+@@ -72,6 +91,12 @@
+         if (link == null || link.disabled()) {
+             throw new ShortenerException.NotFound(code);
+         }
++        if (link.expiresAt() != null && !clock.instant().isBefore(link.expiresAt())) {
++            throw new ShortenerException.Expired(code);
++        }
++        if (link.maxClicks() != null && !repository.consumeCappedClick(code)) {
++            throw new ShortenerException.Expired(code);
++        }
+         return link;
+     }
+ 
+@@ -79,6 +104,8 @@
+         if (!repository.disable(code)) {
+             throw new ShortenerException.NotFound(code);
+         }
++        // BUG-142: without this the redirect cache kept serving the link until LRU eviction.
++        cache.invalidate(code);
+     }
+ 
+     public LinkStats stats(String code) {
+--- a/src/main/java/com/acme/shortener/web/LinkController.java
++++ b/src/main/java/com/acme/shortener/web/LinkController.java
+@@ -39,7 +39,7 @@
+     @PostMapping
+     public ResponseEntity<LinkResponse> create(@Valid @RequestBody CreateLinkRequest body, HttpServletRequest request) {
+         createLimiter.acquire(request.getRemoteAddr());
+-        Link link = service.create(body.url(), body.customAlias());
++        Link link = service.create(body.url(), body.customAlias(), body.expiresAt(), body.maxClicks());
+         log.info("link_created code={}", link.code());
+         return ResponseEntity.created(URI.create("/api/v1/links/" + link.code())).body(toResponse(link));
+     }
+@@ -62,6 +62,6 @@
+     }
+ 
+     private LinkResponse toResponse(Link link) {
+-        return LinkResponse.from(link, service.shortUrl(link.code()));
++        return LinkResponse.from(link, service.shortUrl(link.code()), service.now());
+     }
+ }
+--- a/src/main/java/com/acme/shortener/web/dto/CreateLinkRequest.java
++++ b/src/main/java/com/acme/shortener/web/dto/CreateLinkRequest.java
+@@ -1,6 +1,9 @@
+ package com.acme.shortener.web.dto;
+ 
++import java.time.Instant;
++
+ import jakarta.validation.constraints.NotBlank;
++import jakarta.validation.constraints.Positive;
+ 
+ /**
+  * Request to shorten a URL. Unknown JSON fields are rejected
+@@ -8,6 +11,9 @@
+  *
+  * @param url         destination, http or https only
+  * @param customAlias optional vanity code, 3-32 chars of {@code [A-Za-z0-9_-]}
++ * @param expiresAt   optional ISO-8601 instant, must be in the future
++ * @param maxClicks   optional positive cap on the number of redirects
+  */
+-public record CreateLinkRequest(@NotBlank String url, String customAlias) {
++public record CreateLinkRequest(@NotBlank String url, String customAlias, Instant expiresAt,
++                                @Positive Long maxClicks) {
+ }
+--- a/src/main/java/com/acme/shortener/web/dto/LinkResponse.java
++++ b/src/main/java/com/acme/shortener/web/dto/LinkResponse.java
+@@ -4,9 +4,15 @@
+ 
+ import com.acme.shortener.domain.Link;
+ 
+-public record LinkResponse(String code, String shortUrl, String url, Instant createdAt, boolean disabled) {
++/**
++ * Link representation. {@code disabled} is kept for v1.0 clients; {@code status} is the
++ * authoritative lifecycle state.
++ */
++public record LinkResponse(String code, String shortUrl, String url, Instant createdAt, boolean disabled,
++                           Link.Status status, Instant expiresAt, Long maxClicks, Long clicksRemaining) {
+ 
+-    public static LinkResponse from(Link link, String shortUrl) {
+-        return new LinkResponse(link.code(), shortUrl, link.url(), link.createdAt(), link.disabled());
++    public static LinkResponse from(Link link, String shortUrl, Instant now) {
++        return new LinkResponse(link.code(), shortUrl, link.url(), link.createdAt(), link.disabled(),
++                link.status(now), link.expiresAt(), link.maxClicks(), link.clicksRemaining());
+     }
+ }
+--- /dev/null
++++ b/src/main/resources/db/migration/V2__link_expiry.sql
+@@ -0,0 +1,6 @@
++-- FEAT-77 link expiry. Additive and nullable only, so v1.0.0 keeps working against
++-- this schema: rolling the application back needs no down-migration.
++ALTER TABLE links ADD COLUMN expires_at TIMESTAMP;
++ALTER TABLE links ADD COLUMN max_clicks BIGINT;
++-- Only maintained for links with max_clicks; uncapped links never pay for a write on redirect.
++ALTER TABLE links ADD COLUMN capped_clicks BIGINT DEFAULT 0 NOT NULL;
+--- a/src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
++++ b/src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
+@@ -130,6 +130,6 @@
+         mvc.perform(get("/healthz")).andExpect(jsonPath("$.status").value("ok"));
+         mvc.perform(get("/readyz")).andExpect(status().isOk())
+                 .andExpect(jsonPath("$.status").value("ready"))
+-                .andExpect(jsonPath("$.schemaVersion").value(1));
++                .andExpect(jsonPath("$.schemaVersion").value(2));
+     }
+ }
+--- /dev/null
++++ b/src/test/java/com/acme/shortener/LinkExpiryIntegrationTest.java
+@@ -0,0 +1,138 @@
++package com.acme.shortener;
++
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import java.time.Clock;
++import java.time.Duration;
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.ZoneOffset;
++
++import com.jayway.jsonpath.JsonPath;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.boot.test.context.TestConfiguration;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Primary;
++import org.springframework.http.MediaType;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.ResultActions;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++import org.springframework.web.context.WebApplicationContext;
++
++/** FEAT-77 link expiry and the BUG-142 regression, with a controllable clock. */
++@SpringBootTest
++@ActiveProfiles("test")
++class LinkExpiryIntegrationTest {
++
++    static final class MutableClock extends Clock {
++        private Instant now = Instant.parse("2026-06-01T10:00:00Z");
++
++        void advance(Duration d) {
++            now = now.plus(d);
++        }
++
++        @Override
++        public ZoneId getZone() {
++            return ZoneOffset.UTC;
++        }
++
++        @Override
++        public Clock withZone(ZoneId zone) {
++            return this;
++        }
++
++        @Override
++        public Instant instant() {
++            return now;
++        }
++    }
++
++    @TestConfiguration
++    static class ClockConfig {
++        @Bean
++        @Primary
++        MutableClock testClock() {
++            return new MutableClock();
++        }
++    }
++
++    @Autowired
++    WebApplicationContext context;
++    @Autowired
++    MutableClock clock;
++    MockMvc mvc;
++
++    @BeforeEach
++    void setUp() {
++        mvc = MockMvcBuilders.webAppContextSetup(context).build();
++    }
++
++    ResultActions create(String json) throws Exception {
++        return mvc.perform(post("/api/v1/links").contentType(MediaType.APPLICATION_JSON).content(json));
++    }
++
++    String code(ResultActions created) throws Exception {
++        return JsonPath.read(created.andExpect(status().isCreated()).andReturn().getResponse().getContentAsString(), "$.code");
++    }
++
++    @Test
++    void disabledLinkStopsRedirectingImmediately() throws Exception {
++        String code = code(create("{\"url\":\"https://example.com/bug142\"}"));
++        mvc.perform(get("/" + code)).andExpect(status().isFound()); // warms the redirect cache
++        mvc.perform(delete("/api/v1/links/" + code)).andExpect(status().isNoContent());
++        mvc.perform(get("/" + code)).andExpect(status().isNotFound());
++    }
++
++    @Test
++    void linkStopsRedirectingAfterExpiry() throws Exception {
++        Instant expiry = clock.instant().plus(Duration.ofHours(1));
++        String code = code(create("{\"url\":\"https://example.com/sale\",\"expiresAt\":\"" + expiry + "\"}"));
++        mvc.perform(get("/" + code)).andExpect(status().isFound());
++        clock.advance(Duration.ofHours(2));
++        mvc.perform(get("/" + code)).andExpect(status().isGone())
++                .andExpect(jsonPath("$.error.code").value("link_expired"));
++        mvc.perform(get("/api/v1/links/" + code)).andExpect(status().isOk())
++                .andExpect(jsonPath("$.status").value("EXPIRED"));
++    }
++
++    @Test
++    void linkStopsRedirectingAfterMaxClicks() throws Exception {
++        String code = code(create("{\"url\":\"https://example.com/once\",\"maxClicks\":2}"));
++        mvc.perform(get("/" + code)).andExpect(status().isFound());
++        mvc.perform(get("/" + code)).andExpect(status().isFound());
++        mvc.perform(get("/" + code)).andExpect(status().isGone())
++                .andExpect(jsonPath("$.error.code").value("link_expired"));
++        mvc.perform(get("/api/v1/links/" + code)).andExpect(jsonPath("$.clicksRemaining").value(0))
++                .andExpect(jsonPath("$.status").value("EXPIRED"));
++    }
++
++    @Test
++    void expiresAtMustBeInTheFutureAndMaxClicksPositive() throws Exception {
++        create("{\"url\":\"https://example.com\",\"expiresAt\":\"" + clock.instant().minusSeconds(1) + "\"}")
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("invalid_expiry"));
++        create("{\"url\":\"https://example.com\",\"maxClicks\":0}")
++                .andExpect(status().isUnprocessableContent())
++                .andExpect(jsonPath("$.error.code").value("validation_error"));
++    }
++
++    @Test
++    void linkResponseReportsLifecycleStatus() throws Exception {
++        Instant expiry = clock.instant().plus(Duration.ofDays(7));
++        create("{\"url\":\"https://example.com\",\"customAlias\":\"week-sale\",\"expiresAt\":\"" + expiry
++                + "\",\"maxClicks\":100}")
++                .andExpect(status().isCreated())
++                .andExpect(jsonPath("$.status").value("ACTIVE"))
++                .andExpect(jsonPath("$.expiresAt").value(expiry.toString()))
++                .andExpect(jsonPath("$.maxClicks").value(100))
++                .andExpect(jsonPath("$.clicksRemaining").value(100));
++    }
++}

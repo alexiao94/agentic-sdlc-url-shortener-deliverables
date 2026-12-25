@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Register - URL shortener</title>
+<link rel="stylesheet" href="/app/assets/app.css">
+<script src="/app/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site-header">
+<p class="brand">URL shortener</p>
+</header>
+<main id="main" tabindex="-1">
+<h1>Create an account</h1>
+<form method="post" action="/app/register" class="form" novalidate>
+<input type="hidden" name="_csrf" value="tok&amp;&lt;en&quot;&#39;1">
+<div class="field">
+<label for="email">Email address (required)</label>
+<p id="email-hint" class="hint">Used to sign in. It is stored only as a one-way hash.</p>
+<p id="email-error" class="error" role="alert">&lt;i&gt;bad&lt;/i&gt;</p>
+<input id="email" name="email" type="email" value="a&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;b" required autocomplete="off" spellcheck="false" aria-describedby="email-hint email-error" aria-invalid="true">
+</div>
+<div class="field">
+<label for="password">Password (required)</label>
+<p id="password-hint" class="hint">At least 12 characters and at most 72 bytes; not a common password and not your e-mail address.</p>
+<input id="password" name="password" type="password" value="" required autocomplete="new-password" spellcheck="false" aria-describedby="password-hint">
+</div>
+<button type="submit">Register</button>
+</form>
+<p><a id="login-link" href="/app/login">Already have an account? Sign in</a></p>
+</main>
+</body>
+</html>

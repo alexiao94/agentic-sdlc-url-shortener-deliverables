@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SDLC orchestrator</title>
+  <link rel="stylesheet" href="console.css">
+</head>
+<body>
+  <header class="top">
+    <a href="#/" class="brand">SDLC orchestrator <span>· agents do the work, you approve it</span></a>
+    <div class="spacer"></div>
+    <label class="reviewer" id="reviewer-box">Reviewing as
+      <input id="reviewer" placeholder="your name" autocomplete="name" aria-describedby="reviewer-help">
+    </label>
+  </header>
+  <main id="view" aria-live="polite"></main>
+  <dialog id="file-dialog">
+    <div class="head"><span class="mono" id="file-dialog-path"></span><div class="spacer"></div>
+      <button class="ghost" id="file-dialog-close">Close</button></div>
+    <pre id="file-dialog-body"></pre>
+  </dialog>
+  <footer id="reviewer-help">Every decision is recorded in the run's tamper-evident audit log with your name and a fingerprint of
+    what you approved. This console has no login and is served on localhost only.</footer>
+  <script src="console.js"></script>
+</body>
+</html>

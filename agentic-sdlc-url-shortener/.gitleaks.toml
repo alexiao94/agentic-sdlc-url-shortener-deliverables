@@ -1,0 +1,15 @@
+# Secret scan (CI). Default rules, minus the places that hold detection patterns and test placeholders on
+# purpose: the policy engine's own credential regexes, and test configuration with "not-for-production" values.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Detection patterns and test placeholders"
+paths = [
+  '''orchestrator/src/main/java/com/acme/orchestrator/governance/PolicyEngine\.java''',
+  '''(^|/)src/test/''',
+  '''(^|/)scenarios/.*/changeset/src/test/''',
+]
+regexes = [
+  '''not-for-production''',
+]

@@ -1,0 +1,321 @@
+/*
+ * Web interface styles. Served from the jar; no external fonts or images.
+ * Colour tokens: every text pair meets WCAG 2.1 AA (4.5:1, large text 3:1) and every non-text pair
+ * (borders, focus outline) meets 3:1. Contrast ratios are noted next to each token.
+ * Layout works from 320 px wide (no horizontal scrolling at 360 px).
+ */
+
+:root {
+  --color-text: #1a1a1a;          /* 17.4:1 on --color-bg */
+  --color-text-muted: #4a4a4a;    /* 8.9:1 on --color-bg */
+  --color-bg: #ffffff;
+  --color-link: #0b4f8a;          /* 8.6:1 on --color-bg */
+  --color-link-hover: #083a66;    /* 11.6:1 on --color-bg */
+  --color-header-bg: #12355b;     /* --color-header-text on it: 12.2:1 */
+  --color-header-text: #ffffff;
+  --color-button-bg: #0b4f8a;     /* --color-button-text on it: 8.6:1 */
+  --color-button-bg-hover: #083a66;
+  --color-button-text: #ffffff;
+  --color-secondary-hover: #e8eef5; /* --color-header-bg text on it: 10.5:1 */
+  --color-border: #595959;        /* 7:1 on --color-bg (non-text 3:1 required) */
+  --color-rule: #8a8a8a;          /* 3.5:1 on --color-bg (decorative table rules) */
+  --color-error: #b00020;         /* 6.8:1 on --color-bg */
+  --color-focus: #b35900;         /* 4.8:1 on --color-bg, distinct from the link colour */
+  --color-focus-on-dark: #ffd166; /* 9.5:1 on --color-header-bg */
+  --focus-width: 3px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  line-height: 1.5;
+  color: var(--color-text);
+  background: var(--color-bg);
+  overflow-wrap: break-word;
+}
+
+a {
+  color: var(--color-link);
+  text-decoration: underline;
+}
+
+a:hover {
+  color: var(--color-link-hover);
+}
+
+/* Visible focus for every interactive element (keyboard users). Never removed. */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+main:focus-visible {
+  outline: var(--focus-width) solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+/* Fallback for browsers without :focus-visible. */
+@supports not selector(:focus-visible) {
+  a:focus,
+  button:focus,
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: var(--focus-width) solid var(--color-focus);
+    outline-offset: 2px;
+  }
+}
+
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -3rem;
+  padding: 0.5rem 1rem;
+  background: var(--color-bg);
+  color: var(--color-link);
+  z-index: 10;
+}
+
+.skip-link:focus {
+  top: 0.5rem;
+}
+
+.site-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  background: var(--color-header-bg);
+  color: var(--color-header-text);
+}
+
+.brand {
+  margin: 0;
+  font-weight: 700;
+  font-size: 1.125rem;
+}
+
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+}
+
+.site-header a {
+  color: var(--color-header-text); /* 12.2:1 on --color-header-bg */
+}
+
+.site-header a:hover {
+  color: var(--color-focus-on-dark);
+}
+
+.sign-out {
+  margin: 0;
+}
+
+main {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+h1 {
+  font-size: 1.75rem;
+  line-height: 1.25;
+  margin: 1rem 0;
+}
+
+h2 {
+  font-size: 1.25rem;
+  line-height: 1.3;
+  margin: 1.5rem 0 0.5rem;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: 100%;
+  max-width: 32rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.field p {
+  margin: 0;
+}
+
+label {
+  font-weight: 600;
+}
+
+.hint {
+  color: var(--color-text-muted);
+  font-size: 0.9375rem;
+}
+
+input[type="text"],
+input[type="email"],
+input[type="url"],
+input[type="password"],
+input[type="datetime-local"],
+input[type="date"] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0.5rem 0.625rem;
+  font: inherit;
+  color: var(--color-text);
+  background: var(--color-bg);
+  border: 2px solid var(--color-border);
+  border-radius: 4px;
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+
+button {
+  align-self: flex-start;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0.5rem 1.25rem;
+  font: inherit;
+  font-weight: 600;
+  color: var(--color-button-text);
+  background: var(--color-button-bg);
+  border: 2px solid var(--color-button-bg);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--color-button-bg-hover);
+}
+
+.button-secondary {
+  color: var(--color-header-bg);
+  background: var(--color-bg);
+  border-color: var(--color-bg);
+}
+
+.button-secondary:hover {
+  background: var(--color-secondary-hover);
+}
+
+.site-header button:focus-visible,
+.site-header a:focus-visible {
+  outline-color: var(--color-focus-on-dark); /* visible on the dark header */
+}
+
+.error {
+  color: var(--color-error);
+  font-weight: 600;
+}
+
+[role="alert"]:empty {
+  display: none;
+}
+
+.short-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.target-url {
+  overflow-wrap: anywhere;
+}
+
+.link-details dd {
+  margin: 0 0 0.75rem;
+  min-width: 0;
+}
+
+.link-details dt {
+  font-weight: 600;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+}
+
+caption {
+  text-align: left;
+  font-weight: 600;
+  padding: 0.5rem 0;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.375rem 0.5rem;
+  border-bottom: 1px solid var(--color-rule);
+  overflow-wrap: anywhere;
+}
+
+.table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Small screens, down to 320 px. */
+@media (max-width: 480px) {
+  main {
+    padding: 0.75rem;
+  }
+
+  h1 {
+    font-size: 1.5rem;
+  }
+
+  button {
+    width: 100%;
+  }
+
+  .sign-out button {
+    width: auto;
+  }
+
+  .site-header {
+    padding: 0.5rem 0.75rem;
+  }
+}
+
+/* Windows high-contrast / forced colours: keep focus and borders visible with system colours. */
+@media (forced-colors: active) {
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  main:focus-visible {
+    outline-color: Highlight;
+  }
+
+  button,
+  input {
+    border-color: ButtonText;
+  }
+}

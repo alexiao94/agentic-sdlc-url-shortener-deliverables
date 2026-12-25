@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: shortener-service
+  datasource:
+    url: ${SHORTENER_DB_URL:jdbc:h2:file:./data/shortener;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE}
+    username: ${SHORTENER_DB_USER:sa}
+    password: ${SHORTENER_DB_PASSWORD:}
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+  mvc:
+    problemdetails:
+      enabled: false
+
+server:
+  port: ${PORT:8080}
+  shutdown: graceful
+
+shortener:
+  base-url: ${SHORTENER_BASE_URL:http://localhost:8080}
+  code-length: 7
+  max-url-length: 2048
+  create-rate-per-minute: ${SHORTENER_CREATE_RATE_PER_MINUTE:60}
+  api-keys: ${SHORTENER_API_KEYS:}
+  analytics-secret: ${SHORTENER_ANALYTICS_SECRET:dev-only-analytics-secret}
+  cache-size: 10000
+  block-private-hosts: true
+  async-analytics: true

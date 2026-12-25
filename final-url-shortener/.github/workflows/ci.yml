@@ -1,0 +1,58 @@
+# CI for every pull request (including the releases the orchestrator opens) and every push to main.
+# Platform template: the same for every service the orchestrator creates. The orchestrator ran the tests in
+# its sandbox already; CI re-runs them independently, from what is actually in the PR.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      # Integration tests may use Testcontainers: the runner has Docker.
+      - name: Build and test
+        run: mvn -B -ntp verify
+      - name: Keep the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+
+  image:
+    name: image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the image (not pushed)
+        run: docker build --build-arg REVISION=${{ github.sha }} -t ${{ github.event.repository.name }}:ci .
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: gitleaks
+        run: >
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest
+          dir /repo --config /repo/.gitleaks.toml --redact --no-banner --exit-code 1

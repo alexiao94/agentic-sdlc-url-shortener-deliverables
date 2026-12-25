@@ -1,0 +1,26 @@
+# Opt-in: lets the containerised orchestrator run the service's Testcontainers tests (PostgreSQL, Redis)
+# in its verify stage, by giving it the host's Docker daemon.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.testcontainers.yml run --rm orchestrator
+#
+# Security trade-off: access to the Docker socket is equivalent to root on the Docker host. Only use this
+# on a machine you control (your laptop, a dedicated CI runner), never on a shared host. Running the
+# orchestrator directly with `java -jar` needs none of this.
+# The container user (uid 10001) joins the socket's group: on Docker Desktop (Windows, macOS) the socket
+# is owned by group 0, the default; on Linux set DOCKER_GID to the host's docker group id
+# (getent group docker | cut -d: -f3).
+services:
+  orchestrator:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:-0}"
+    environment:
+      # Use the mounted socket. Testcontainers 2's Docker Desktop detection fails inside a container and
+      # stops the search, so the strategy is named explicitly.
+      DOCKER_HOST: unix:///var/run/docker.sock
+      TESTCONTAINERS_DOCKER_CLIENT_STRATEGY: org.testcontainers.dockerclient.EnvironmentAndSystemPropertyClientProviderStrategy
+      # Test containers start on the host's daemon: reach their mapped ports through the host.
+      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

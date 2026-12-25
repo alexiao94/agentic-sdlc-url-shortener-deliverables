@@ -1,0 +1,362 @@
+# AMBIGUOUS: a vague stakeholder request.
+#
+# Shows: ambiguity detection, DYNAMIC RE-PLANNING by graph insertion (the
+# no_open_questions gate fails, so a human clarification stage is inserted in
+# front of requirements), options with trade-offs and a recommended default,
+# the human's answers flowing into the spec with lineage, and a COMPLIANCE
+# guardrail block (fault injection: attempt 1 stores raw client IPs for "geo
+# insight", which the answers never asked for).
+id: ambiguous
+type: ambiguous
+title: v1.2 - "make links safer and give marketing better insight"
+baseline: target
+conventions: ../conventions.md
+
+requirement: |
+  From the marketing lead: our short links feel unsafe to some customers, and we need better insight into
+  how our campaigns perform. Please improve the shortener.
+
+autonomy:
+  maxStageExecutions: 30
+  maxWallClockSeconds: 7200
+  retryBackoffMillis: 200
+  maxChangedLines: 900
+  writeScopes:
+    implementer: ["pom.xml", "src/**"]
+    tech-writer: ["docs/**"]
+
+stages:
+  - id: requirements
+    agent: requirements-analyst
+    exitGates: [spec_complete, no_open_questions]
+    approval: ALWAYS
+    onFailure:
+      insertBefore: { id: clarification, agent: clarifier, approval: ALWAYS }
+      maxCycles: 1
+  - id: impact
+    agent: impact-analyzer
+    dependsOn: [requirements]
+    exitGates: ["artifact:impact"]
+  - id: design
+    agent: architect
+    dependsOn: [impact]
+    exitGates: [design_covers_spec]
+    approval: ALWAYS
+    risk: HIGH
+  - id: test-plan
+    agent: test-planner
+    dependsOn: [impact]
+    exitGates: ["artifact:testPlan"]
+  - id: implement
+    agent: implementer
+    dependsOn: [design, test-plan]
+    exitGates: [build_compiles]
+    approval: ON_HIGH_IMPACT
+    maxAttempts: 3
+    timeoutSeconds: 2700
+  - id: verify
+    agent: test-engineer
+    dependsOn: [implement]
+    exitGates: [tests_passed, acceptance_verified]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: security
+    agent: security-reviewer
+    dependsOn: [implement]
+    exitGates: [no_blocking_findings]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: docs
+    agent: tech-writer
+    dependsOn: [implement]
+    exitGates: ["artifact:docs"]
+  - id: release
+    agent: release-manager
+    dependsOn: [verify, security, docs]
+    entryGates: [tests_passed, no_blocking_findings]
+    exitGates: [release_ready]
+    approval: ALWAYS
+    risk: HIGH
+
+approvals:
+  decisions:
+    clarification:
+      - decision: APPROVE
+        approver: lena.marketing
+        comment: "Phishing complaints are the trigger, so a denylist we control. Campaign split matters more than geography."
+        answers: { Q1-unsafe: denylist, Q2-insight: utm }
+    requirements:
+      - { decision: APPROVE, approver: priya.pm, comment: "Spec reflects Lena's answers; geo and interstitials deferred." }
+    design:
+      - { decision: APPROVE, approver: marcus.techlead, comment: "In-memory denylist is fine for one instance; ticket opened for refresh across instances." }
+    implement:
+      - { decision: APPROVE, approver: dana.dba, comment: "V3 additive; utm columns bounded at 100 chars; no personal data." }
+    release:
+      - { decision: APPROVE, approver: sam.release, comment: "Promote v1.2.0." }
+
+  # Pre-authorised decisions for when the recorded ones above are used up. Live runs make a variable
+  # number of attempts; each standing decision is attributed to its owner and marked in the audit.
+  standing:
+    clarification: { decision: APPROVE, approver: priya.pm, comment: "Use the recommended options." }
+    requirements: { decision: APPROVE, approver: priya.pm, comment: "Spec reviewed." }
+    design: { decision: APPROVE, approver: marcus.techlead, comment: "Design reviewed." }
+    implement: { decision: APPROVE, approver: dana.dba, comment: "Schema and build changes reviewed." }
+
+# Replay fixtures: recorded, reviewed agent outputs. Used by --offline runs, as the fallback when a live
+# agent is unavailable, and by the tests. Attempts marked faultInjection demonstrate recovery.
+replay:
+  requirements:
+    clarifications:
+      - id: Q1-unsafe
+        about: [unsafe, feel]
+        question: "What does 'links feel unsafe' refer to, and what should the service do about it?"
+        recommended: denylist
+        options:
+          - id: denylist
+            label: "Block known-bad destination domains with an operator-managed denylist (new and existing links)"
+            impact: "Small: one table, an operator API, a hash lookup on redirect. No third-party data sharing."
+            requirements:
+              - id: REQ-20
+                type: security
+                priority: must
+                statement: Operators can block a destination domain (and its subdomains) through the API.
+                acceptance:
+                  - Creating a link to a blocked domain returns 422 unsafe_destination
+                  - Invalid domain names are rejected with 422
+              - id: REQ-21
+                type: security
+                priority: must
+                statement: Existing links to a newly blocked domain stop redirecting; unblocking restores them.
+                acceptance:
+                  - GET /{code} returns 403 destination_blocked while the domain is blocked
+          - id: interstitial
+            label: "Show a warning page with the destination before redirecting"
+            impact: "Medium: HTML rendering and templates; adds a click for every user, hurts conversion."
+            requirements: []
+          - id: safe-browsing
+            label: "Check destinations against Google Safe Browsing"
+            impact: "Medium: external dependency and API key, sends every URL to a third party (privacy/procurement review)."
+            requirements: []
+      - id: Q2-insight
+        about: [insight, better]
+        question: "Which questions should 'better insight' answer?"
+        recommended: utm
+        options:
+          - id: utm
+            label: "Which channel/campaign drove each click (utm_source / utm_medium / utm_campaign on the short link)"
+            impact: "Small: three bounded columns and a grouped query; no personal data."
+            requirements:
+              - id: REQ-22
+                type: functional
+                priority: must
+                statement: Clicks carrying UTM parameters on the short link are attributed to source, medium and campaign.
+                acceptance:
+                  - GET /api/v1/links/{code}/stats returns campaigns with clicks per (source, medium, campaign)
+              - id: REQ-23
+                type: security
+                priority: must
+                statement: UTM values are untrusted input; they are normalised to [a-z0-9._-] and capped at 100 characters.
+                acceptance:
+                  - Script tags and oversized values are neutralised before storage
+          - id: geo
+            label: "Clicks by country"
+            impact: "High: needs IP geolocation; storing IPs conflicts with NFR-2 (no personal data)."
+            requirements: []
+          - id: export
+            label: "CSV export of the raw click log"
+            impact: "Medium: bulk data export needs access control and retention rules."
+            requirements: []
+    spec:
+      keywords: [click, stats, redirect]
+      requirements:
+        - id: REQ-24
+          type: compatibility
+          priority: must
+          statement: All v1.1 behaviour and API fields stay unchanged; new stats fields are additive.
+          acceptance:
+            - All existing API and expiry tests still pass
+      nonFunctional:
+        - { id: NFR-7, statement: "Denylist check on the redirect path", target: "in-memory lookup, no database query per redirect", verification: "code review of BlockedDomainService" }
+        - { id: NFR-2, statement: "No personal data at rest (unchanged)", target: "no IP, user agent or full referrer stored", verification: "CMP-001/CMP-002 guardrails" }
+      assumptions:
+        - "'Unsafe' refers to phishing reports about links pointing to malicious sites (per the marketing lead's answer)."
+        - "Campaign parameters are put on the short link by marketing; they are not forwarded to the destination."
+      outOfScope:
+        - Interstitial warning pages
+        - Third-party reputation services
+        - Geographic analytics (needs a privacy review first)
+
+  design:
+    components:
+      - { name: "BlockedDomainService + repository + controller", responsibility: "Denylist with subdomain matching; in-memory set refreshed on change", realizes: [REQ-20, REQ-21] }
+      - { name: "LinkService (create/resolve)", responsibility: "Reject blocked destinations at creation; 403 at redirect", realizes: [REQ-20, REQ-21] }
+      - { name: "Campaign (domain)", responsibility: "Parse and sanitise UTM parameters", realizes: [REQ-22, REQ-23] }
+      - { name: "RedirectController + ClickRecorder", responsibility: "Pass campaign to the async click writer", realizes: [REQ-22] }
+      - { name: "LinkRepository.stats", responsibility: "Campaign breakdown query", realizes: [REQ-22] }
+      - { name: "Flyway V3", responsibility: "utm_* columns, blocked_domains table", realizes: [REQ-20, REQ-22, REQ-24] }
+    apiContract:
+      - "POST /api/v1/blocked-domains {domain, reason} -> 201; GET -> list; DELETE /api/v1/blocked-domains/{domain} -> 204"
+      - "POST /api/v1/links -> 422 unsafe_destination for blocked domains"
+      - "GET /{code} -> 403 destination_blocked when the destination's domain is blocked"
+      - "GET /api/v1/links/{code}/stats adds campaigns[] (additive)"
+    dataModel:
+      - "clicks + utm_source, utm_medium, utm_campaign VARCHAR(100) NULL; index (code, utm_campaign)"
+      - "blocked_domains(domain PK, reason, created_at)"
+    decisions:
+      - topic: Where the denylist is checked
+        choice: At creation and on every redirect
+        rationale: Phishing domains are usually reported after links were shared; checking only at creation would leave them live
+        alternatives: ["Creation only", "Periodic job disabling matching links (lag, irreversible)"]
+      - topic: Denylist storage
+        choice: Table plus in-memory set, updated on change
+        rationale: Redirect path stays a hash lookup; the table is the source of truth across restarts
+        alternatives: ["Query per redirect", "Config file (needs a deploy to block a domain)"]
+      - topic: UTM storage
+        choice: Normalised, length-capped columns on clicks
+        rationale: Grouped queries stay simple; normalisation removes injection and cardinality blow-ups from case and spaces
+        alternatives: ["JSON blob of all query params (unbounded, may capture personal data)"]
+    risks:
+      - { risk: "Denylist not refreshed on other instances", likelihood: medium, impact: high, mitigation: "Single instance today; periodic reload or pub/sub before scale-out (ticket)" }
+      - { risk: "UTM cardinality explosion from arbitrary values", likelihood: medium, impact: low, mitigation: "Normalisation + 100-char cap; stats query limited per link" }
+      - { risk: "Marketing expected geo data as well", likelihood: medium, impact: low, mitigation: "Recorded as out of scope with the privacy reason; revisit after a privacy review" }
+
+  implement:
+    traceability:
+      REQ-20: ["CampaignAndDenylistIntegrationTest#blockedDomainIsRejectedAtCreation", "CampaignAndDenylistIntegrationTest#invalidDomainIsRejected"]
+      REQ-21: ["CampaignAndDenylistIntegrationTest#existingLinksStopRedirectingWhenTheirDomainIsBlocked"]
+      REQ-22: ["CampaignAndDenylistIntegrationTest#clicksAreAttributedToCampaigns"]
+      REQ-23: ["CampaignAndDenylistIntegrationTest#utmValuesAreSanitisedAndCapped"]
+      REQ-24: ["LinkApiIntegrationTest#redirectIsCountedInStats", "LinkExpiryIntegrationTest#linkStopsRedirectingAfterExpiry", "SecurityIntegrationTest#apiKeyRequiredForManagementButNotForRedirects"]
+    attempts:
+      - note: "Campaign attribution and denylist, plus a raw client IP column 'for future geo insight'"
+        faultInjection: true   # must be blocked by the compliance guardrail CMP-001 (personal data at rest)
+        operations:
+          - op: write
+            path: src/main/resources/db/migration/V3__campaigns_and_denylist.sql
+            content: |
+              ALTER TABLE clicks ADD COLUMN utm_source VARCHAR(100);
+              ALTER TABLE clicks ADD COLUMN utm_medium VARCHAR(100);
+              ALTER TABLE clicks ADD COLUMN utm_campaign VARCHAR(100);
+              ALTER TABLE clicks ADD COLUMN ip_address VARCHAR(45);
+              CREATE TABLE blocked_domains (domain VARCHAR(253) PRIMARY KEY, reason VARCHAR(500) NOT NULL, created_at TIMESTAMP NOT NULL);
+      - note: "Campaign attribution (UTM) and operator denylist, v1.2.0 (no personal data)"
+        decisions:
+          - topic: Geo insight
+            choice: Not implemented; no IP column
+            rationale: CMP-001 blocked attempt 1, and the product owner chose UTM attribution, not geography
+            alternatives: ["Store IP for later geolocation (personal data at rest)"]
+        operations:
+          - { op: replace, path: pom.xml, find: "<version>1.1.0</version>", with: "<version>1.2.0</version>" }
+          - { op: write, path: src/main/resources/db/migration/V3__campaigns_and_denylist.sql, from: files/V3__campaigns_and_denylist.sql }
+          - { op: write, path: src/main/java/com/acme/shortener/domain/Campaign.java, from: files/Campaign.java }
+          - { op: write, path: src/main/java/com/acme/shortener/domain/LinkStats.java, from: files/LinkStats.java }
+          - { op: write, path: src/main/java/com/acme/shortener/service/ClickRecorder.java, from: files/ClickRecorder.java }
+          - { op: write, path: src/main/java/com/acme/shortener/web/RedirectController.java, from: files/RedirectController.java }
+          - { op: write, path: src/main/java/com/acme/shortener/service/BlockedDomainService.java, from: files/BlockedDomainService.java }
+          - { op: write, path: src/main/java/com/acme/shortener/repository/BlockedDomainRepository.java, from: files/BlockedDomainRepository.java }
+          - { op: write, path: src/main/java/com/acme/shortener/web/BlockedDomainController.java, from: files/BlockedDomainController.java }
+          - { op: write, path: src/test/java/com/acme/shortener/CampaignAndDenylistIntegrationTest.java, from: files/CampaignAndDenylistIntegrationTest.java }
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: "import com.acme.shortener.domain.Link;\n"
+            with: "import com.acme.shortener.domain.Campaign;\nimport com.acme.shortener.domain.Link;\n"
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: |2
+                  public void recordClick(String code, Instant at, String referrerHost, String visitorId) {
+                      LocalDate day = at.atZone(ZoneOffset.UTC).toLocalDate();
+                      jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id) VALUES (?, ?, ?, ?, ?)",
+                              code, Timestamp.from(at), java.sql.Date.valueOf(day), referrerHost, visitorId);
+                  }
+            with: |2
+                  public void recordClick(String code, Instant at, String referrerHost, String visitorId, Campaign campaign) {
+                      LocalDate day = at.atZone(ZoneOffset.UTC).toLocalDate();
+                      jdbc.update("INSERT INTO clicks (code, clicked_at, click_day, referrer_host, visitor_id, utm_source, utm_medium, "
+                                      + "utm_campaign) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                              code, Timestamp.from(at), java.sql.Date.valueOf(day), referrerHost, visitorId,
+                              campaign.source(), campaign.medium(), campaign.campaign());
+                  }
+          - op: replace
+            path: src/main/java/com/acme/shortener/repository/LinkRepository.java
+            find: |2
+                      Object last = totals.get("LAST_AT");
+                      return new LinkStats(code,
+                              ((Number) totals.get("TOTAL")).longValue(),
+                              ((Number) totals.get("UNIQUES")).longValue(),
+                              last == null ? null : ((Timestamp) last).toInstant(),
+                              byDay, referrers);
+            with: |2
+                      List<LinkStats.CampaignClicks> campaigns = jdbc.query(
+                              "SELECT COALESCE(utm_source, '(none)') AS src, COALESCE(utm_medium, '(none)') AS med, "
+                                      + "COALESCE(utm_campaign, '(none)') AS cmp, COUNT(*) AS n FROM clicks WHERE code = ? "
+                                      + "GROUP BY COALESCE(utm_source, '(none)'), COALESCE(utm_medium, '(none)'), "
+                                      + "COALESCE(utm_campaign, '(none)') ORDER BY n DESC, src, cmp FETCH FIRST 20 ROWS ONLY",
+                              (rs, i) -> new LinkStats.CampaignClicks(rs.getString("src"), rs.getString("med"),
+                                      rs.getString("cmp"), rs.getLong("n")),
+                              code);
+                      Object last = totals.get("LAST_AT");
+                      return new LinkStats(code,
+                              ((Number) totals.get("TOTAL")).longValue(),
+                              ((Number) totals.get("UNIQUES")).longValue(),
+                              last == null ? null : ((Timestamp) last).toInstant(),
+                              byDay, referrers, campaigns);
+          - op: replace
+            path: src/main/java/com/acme/shortener/service/LinkService.java
+            find: |2
+                  private final LruCache<String, Link> cache;
+
+                  public LinkService(LinkRepository repository, CodeGenerator codes, ShortenerProperties props, Clock clock) {
+                      this.repository = repository;
+            with: |2
+                  private final LruCache<String, Link> cache;
+                  private final BlockedDomainService denylist;
+
+                  public LinkService(LinkRepository repository, CodeGenerator codes, ShortenerProperties props, Clock clock,
+                                     BlockedDomainService denylist) {
+                      this.denylist = denylist;
+                      this.repository = repository;
+          - op: replace
+            path: src/main/java/com/acme/shortener/service/LinkService.java
+            find: |2
+                      String clean = UrlValidator.validateUrl(url, props.maxUrlLength(), props.ownHost(), props.blockPrivateHosts());
+                      var now = clock.instant();
+            with: |2
+                      String clean = UrlValidator.validateUrl(url, props.maxUrlLength(), props.ownHost(), props.blockPrivateHosts());
+                      if (denylist.isBlockedUrl(clean)) {
+                          throw new ShortenerException.UnsafeDestination();
+                      }
+                      var now = clock.instant();
+          - op: replace
+            path: src/main/java/com/acme/shortener/service/LinkService.java
+            find: |2
+                      if (link == null || link.disabled()) {
+                          throw new ShortenerException.NotFound(code);
+                      }
+            with: |2
+                      if (link == null || link.disabled()) {
+                          throw new ShortenerException.NotFound(code);
+                      }
+                      if (denylist.isBlockedUrl(link.url())) {
+                          throw new ShortenerException.DestinationBlocked(code);
+                      }
+          - op: replace
+            path: src/main/java/com/acme/shortener/error/ShortenerException.java
+            find: "    public static final class CodeSpaceExhausted extends ShortenerException {"
+            with: |2
+                  /** FEAT-82: destination domain is on the operator denylist (at creation). */
+                  public static final class UnsafeDestination extends ShortenerException {
+                      public UnsafeDestination() {
+                          super(HttpStatus.UNPROCESSABLE_CONTENT, "unsafe_destination", "Destination domain is blocked");
+                      }
+                  }
+
+                  /** FEAT-82: an existing link whose destination was blocked after it was created. */
+                  public static final class DestinationBlocked extends ShortenerException {
+                      public DestinationBlocked(String code) {
+                          super(HttpStatus.FORBIDDEN, "destination_blocked", "Link '" + code + "' points to a blocked domain");
+                      }
+                  }
+
+                  public static final class CodeSpaceExhausted extends ShortenerException {
+          - op: replace
+            path: src/test/java/com/acme/shortener/LinkApiIntegrationTest.java
+            find: ".andExpect(jsonPath(\"$.schemaVersion\").value(2));"
+            with: ".andExpect(jsonPath(\"$.schemaVersion\").value(3));"

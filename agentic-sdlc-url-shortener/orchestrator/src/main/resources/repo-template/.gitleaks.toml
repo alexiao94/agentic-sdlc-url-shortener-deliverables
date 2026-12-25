@@ -1,0 +1,12 @@
+# Secret scan (CI). Default rules; test configuration may hold placeholder values marked not-for-production.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test placeholders"
+paths = [
+  '''(^|/)src/test/''',
+]
+regexes = [
+  '''not-for-production''',
+]

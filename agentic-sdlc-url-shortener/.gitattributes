@@ -1,0 +1,5 @@
+# Keep LF everywhere: Dockerfiles and shell steps run in Linux containers, and the
+# offline replay check compares generated files byte for byte.
+* text=auto eol=lf
+*.jar binary
+*.png binary

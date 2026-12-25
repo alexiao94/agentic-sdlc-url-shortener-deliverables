@@ -1,0 +1,4 @@
+shortener:
+  base-url: http://localhost
+  analytics-secret: test-analytics-secret-not-for-production
+  api-key-pepper: test-api-key-pepper-not-for-production

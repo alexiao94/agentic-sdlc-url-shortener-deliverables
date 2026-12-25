@@ -1,0 +1,273 @@
+# GREENFIELD: build the URL shortener from nothing.
+#
+# Shows: full SDLC graph, parallel branches with a synchronisation barrier,
+# sign-off checkpoints, schema-change approval, and NON-LINEAR recovery:
+# implementation attempt 1 is deliberately flawed (fault injection: predictable
+# java.util.Random for codes). The security review fails, the graph loops back
+# to `implement` with the finding as feedback, the workspace is rolled back,
+# and every downstream stage is re-planned.
+#
+# Live runs build the production-grade service the requirement describes, following
+# ../conventions.md (PostgreSQL, Redis, Spring Security, Actuator, Testcontainers).
+# The replay fixtures below are the lightweight offline version (H2, in-process cache
+# and rate limiter): they demonstrate the workflow and governance without an API key,
+# and they do not meet every production requirement.
+id: greenfield
+type: greenfield
+title: URL shortener v1 - core APIs, analytics and reliability
+baseline: empty
+conventions: ../conventions.md
+
+requirement: |
+  Build a URL shortener service for production use. Users create a short link for a long URL, optionally
+  with a custom alias, and anyone opening the short link is redirected to the original URL. Link owners can
+  look up their links, disable them, and see click analytics: total clicks, unique visitors, clicks per day
+  and top referrers. API clients authenticate with API keys that operators issue and revoke, and a client
+  can only see and manage its own links. Link creation is rate limited per client (60 per minute by
+  default), and only http and https destinations are allowed.
+  The service runs as several instances behind a load balancer and must behave the same whichever instance
+  serves a request, including rate limits and the effect of disabling a link. Redirects are the hot path:
+  they must never wait for analytics writes, and they must keep working when the cache is unavailable.
+  Click events must survive a restart or redeploy of any instance, and analytics must not store personal
+  data. The service must expose liveness and readiness probes, metrics for monitoring and a machine-readable
+  API description, and must refuse to start without its secrets.
+
+autonomy:
+  maxStageExecutions: 30
+  # A live implementation attempt returns the whole service in one reply (tens of minutes).
+  maxWallClockSeconds: 10800
+  retryBackoffMillis: 200
+  maxChangedLines: 5000
+  writeScopes:
+    implementer: ["pom.xml", ".gitignore", "src/**"]
+    tech-writer: ["docs/**"]
+
+stages:
+  - id: requirements
+    agent: requirements-analyst
+    exitGates: [spec_complete, no_open_questions]
+    approval: ALWAYS
+    onFailure:
+      insertBefore: { id: clarification, agent: clarifier, approval: ALWAYS }
+      maxCycles: 1
+  - id: design
+    agent: architect
+    dependsOn: [requirements]
+    exitGates: [design_covers_spec]
+    approval: ALWAYS
+    risk: HIGH
+  - id: test-plan
+    agent: test-planner
+    dependsOn: [requirements]
+    exitGates: ["artifact:testPlan"]
+  - id: implement
+    agent: implementer
+    dependsOn: [design, test-plan]          # synchronisation point for the two parallel branches
+    entryGates: ["artifact:design", "artifact:testPlan"]
+    exitGates: [build_compiles]
+    approval: ON_HIGH_IMPACT
+    maxAttempts: 3
+    timeoutSeconds: 2700                    # one live attempt writes the whole service
+  - id: verify
+    agent: test-engineer
+    dependsOn: [implement]
+    exitGates: [tests_passed, acceptance_verified]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: security
+    agent: security-reviewer
+    dependsOn: [implement]
+    exitGates: [no_blocking_findings]
+    onFailure: { reopen: implement, maxCycles: 2 }
+  - id: docs
+    agent: tech-writer
+    dependsOn: [implement]
+    exitGates: ["artifact:docs"]
+  - id: release
+    agent: release-manager
+    dependsOn: [verify, security, docs]       # barrier: all three parallel checks must pass
+    entryGates: [tests_passed, no_blocking_findings]
+    exitGates: [release_ready]
+    approval: ALWAYS
+    risk: HIGH
+
+approvals:
+  decisions:
+    requirements:
+      - { decision: APPROVE, approver: priya.pm, comment: "Scope matches the product brief. NFR-4 latency target accepted." }
+    design:
+      - { decision: APPROVE, approver: marcus.techlead, comment: "ADRs accepted. Revisit Redis rate limiting before multi-instance rollout." }
+    implement:
+      - { decision: APPROVE, approver: dana.dba, comment: "V1 schema reviewed: PK on code, index on (code, click_day)." }
+      - { decision: APPROVE, approver: dana.dba, comment: "Re-approved after the security fix; schema unchanged." }
+    release:
+      - { decision: APPROVE, approver: sam.release, comment: "All readiness checks green. Promote v1.0.0." }
+
+  # Pre-authorised decisions for when the recorded ones above are used up. Live runs make a variable
+  # number of attempts; each standing decision is attributed to its owner and marked in the audit.
+  standing:
+    clarification: { decision: APPROVE, approver: priya.pm, comment: "Use the recommended options." }
+    requirements: { decision: APPROVE, approver: priya.pm, comment: "Spec reviewed." }
+    design: { decision: APPROVE, approver: marcus.techlead, comment: "Design reviewed." }
+    implement: { decision: APPROVE, approver: dana.dba, comment: "Schema and build changes reviewed." }
+
+# Replay fixtures: recorded, reviewed agent outputs. Used by --offline runs, as the fallback when a live
+# agent is unavailable, and by the tests. Attempts marked faultInjection demonstrate recovery.
+replay:
+  requirements:
+    spec:
+      keywords: [link, redirect, alias, click, analytics, rate, key, health]
+      requirements:
+        - id: REQ-1
+          type: functional
+          priority: must
+          statement: Create a short link for an http(s) URL; the service assigns a random 7-character base62 code.
+          acceptance:
+            - POST /api/v1/links returns 201 with code, shortUrl, url, createdAt and a Location header
+        - id: REQ-2
+          type: functional
+          priority: must
+          statement: Optionally choose a custom alias (3-32 chars of letters, digits, '-', '_'), unique and not reserved.
+          acceptance:
+            - Duplicate alias returns 409 alias_taken
+            - Reserved or malformed alias returns 422 invalid_alias
+        - id: REQ-3
+          type: functional
+          priority: must
+          statement: Opening a short link redirects to the destination.
+          acceptance:
+            - GET /{code} returns 302 with Location and Cache-Control no-store
+            - Unknown code returns 404 not_found
+        - id: REQ-4
+          type: functional
+          priority: must
+          statement: Owners can read a link's details and disable it.
+          acceptance:
+            - GET /api/v1/links/{code} returns the link
+            - DELETE /api/v1/links/{code} returns 204 and the link reports disabled=true
+        - id: REQ-5
+          type: functional
+          priority: must
+          statement: Click analytics per link - total clicks, unique visitors, clicks per day and top referrers.
+          acceptance:
+            - GET /api/v1/links/{code}/stats returns totals, per-day counts and top referrer hosts
+            - Unique visitors are counted without storing raw IP addresses
+        - id: REQ-6
+          type: security
+          priority: must
+          statement: The management API requires X-API-Key when keys are configured; redirects stay public.
+          acceptance:
+            - Missing or wrong key returns 401 unauthorized; redirects work without a key
+        - id: REQ-7
+          type: security
+          priority: must
+          statement: Link creation is rate limited per client (default 60 per minute).
+          acceptance:
+            - Exceeding the limit returns 429 rate_limited with Retry-After
+        - id: REQ-8
+          type: security
+          priority: must
+          statement: Only http(s) destinations; no embedded credentials, self-links or private/loopback hosts.
+          acceptance:
+            - javascript:, ftp:, credentials, loopback, private and self URLs return 422 invalid_url
+        - id: REQ-9
+          type: operational
+          priority: must
+          statement: Liveness and readiness endpoints for the orchestrator platform.
+          acceptance:
+            - GET /healthz returns ok; GET /readyz returns ready with the schema version
+      nonFunctional:
+        - { id: NFR-1, statement: "Redirects never wait for analytics writes", target: "bounded async queue (10k events); overflow drops events and counts them", verification: "code review + ClickRecorder design" }
+        - { id: NFR-2, statement: "No personal data at rest", target: "0 raw IPs, user agents or full referrer URLs stored", verification: "CMP-001/CMP-002 policy + privacy unit tests" }
+        - { id: NFR-3, statement: "Schema changes are versioned and forward-only", target: "Flyway migrations, released files immutable", verification: "CC-002 policy" }
+        - { id: NFR-4, statement: "Redirect latency at the service", target: "p99 < 50 ms excluding network, at 500 req/s on one instance", verification: "load test - not automated in this prototype" }
+      assumptions:
+        - "'Users' are authenticated API clients (machine to machine); there are no end-user accounts in v1."
+        - The same destination URL may have several codes; no de-duplication.
+        - Disabling is a soft delete so analytics history is kept.
+        - H2 in PostgreSQL mode is acceptable for the prototype; SQL is kept portable to PostgreSQL.
+      outOfScope:
+        - User accounts and per-user link ownership
+        - Malware/phishing reputation checks of destinations
+        - Link expiry (deferred to the next increment)
+
+  design:
+    components:
+      - { name: LinkController, responsibility: "Management API: create, read, disable, stats", realizes: [REQ-1, REQ-2, REQ-4, REQ-5] }
+      - { name: RedirectController, responsibility: "Public 302 redirect, hands click to recorder", realizes: [REQ-3] }
+      - { name: LinkService, responsibility: "Business rules, code allocation with collision retry, redirect cache", realizes: [REQ-1, REQ-2, REQ-3, REQ-4] }
+      - { name: UrlValidator, responsibility: "Destination and alias validation (abuse control)", realizes: [REQ-2, REQ-8] }
+      - { name: ClickRecorder + ClickAnonymizer, responsibility: "Off-path click writes; HMAC daily visitor id; referrer host only", realizes: [REQ-5] }
+      - { name: ApiKeyInterceptor, responsibility: "Constant-time API key check on /api/**", realizes: [REQ-6] }
+      - { name: TokenBucketRateLimiter, responsibility: "Per-client token bucket on link creation", realizes: [REQ-7] }
+      - { name: HealthController, responsibility: "Liveness and readiness (DB + schema version)", realizes: [REQ-9] }
+      - { name: LinkRepository + Flyway V1, responsibility: "Portable SQL with bind parameters; links and clicks tables", realizes: [REQ-1, REQ-4, REQ-5] }
+    apiContract:
+      - "POST /api/v1/links {url, customAlias?} -> 201 LinkResponse | 409 alias_taken | 422 invalid_url|invalid_alias|validation_error | 429 rate_limited"
+      - "GET /api/v1/links/{code} -> 200 LinkResponse | 404 not_found"
+      - "DELETE /api/v1/links/{code} -> 204 | 404"
+      - "GET /api/v1/links/{code}/stats -> 200 LinkStats | 404"
+      - "GET /{code} -> 302 Location | 404"
+      - "GET /healthz, GET /readyz -> 200 | 503"
+      - "Errors: {error: {code, message}}; all /api/** require X-API-Key when keys are configured (401)"
+    dataModel:
+      - "links(code PK varchar(32), url varchar(2048), created_at timestamp, disabled boolean)"
+      - "clicks(id identity PK, code FK, clicked_at timestamp, click_day date, referrer_host varchar(255), visitor_id varchar(64)); index (code, click_day)"
+    decisions:
+      - topic: Short-code scheme
+        choice: Random 7-char base62 from SecureRandom, retry on primary-key collision (max 5)
+        rationale: Not enumerable (unlike sequential ids); 3.5e12 space keeps collisions rare; the DB constraint avoids check-then-insert races
+        alternatives: ["Sequential id + base62 (enumerable)", "Hash of URL (collisions, same URL -> same code leaks usage)"]
+      - topic: Redirect status
+        choice: 302 with Cache-Control no-store
+        rationale: Every click reaches the service (accurate analytics) and disabling a link takes effect immediately
+        alternatives: ["301 (cached by browsers forever: loses analytics, cannot disable)"]
+      - topic: Click recording
+        choice: Bounded async queue, drop-and-count on overflow
+        rationale: Redirect latency is independent of analytics; overload degrades analytics, never redirects
+        alternatives: ["Synchronous insert (couples redirect latency to DB writes)", "Kafka (durable but heavy for v1)"]
+      - topic: Visitor identity
+        choice: HMAC-SHA256(ip|ua|day) with a server secret, truncated
+        rationale: Counts daily unique visitors with no personal data at rest; not joinable across days
+        alternatives: ["Store IP (personal data)", "Cookie id (consent banner needed)"]
+      - topic: Persistence
+        choice: JdbcTemplate + Flyway, H2 (PostgreSQL mode) for the prototype
+        rationale: Explicit SQL is reviewable; portable SQL makes Postgres a configuration change
+        alternatives: ["JPA (hides SQL, heavier)", "Postgres now (needs infra for reviewers to run)"]
+      - topic: Rate limiting
+        choice: In-process token bucket per client IP
+        rationale: No extra infrastructure; interface allows a Redis-backed replacement
+        alternatives: ["Redis (shared across instances)", "API gateway limits"]
+    risks:
+      - { risk: "Open-redirect abuse (phishing/malware links)", likelihood: high, impact: high, mitigation: "Scheme allowlist, private hosts blocked, disable endpoint, API keys; reputation checks are out of scope (documented)" }
+      - { risk: "Click events lost on crash or overload", likelihood: medium, impact: low, mitigation: "Drops are counted and logged; durable log (Kafka) when analytics becomes billing-relevant" }
+      - { risk: "Per-instance rate limits multiply with replicas", likelihood: high, impact: medium, mitigation: "Accepted for single instance; Redis limiter before scale-out" }
+      - { risk: "H2 is not a production database", likelihood: high, impact: medium, mitigation: "Portable SQL, Postgres via SHORTENER_DB_URL; Flyway migrations shared" }
+
+  implement:
+    traceability:
+      REQ-1: ["LinkApiIntegrationTest#createReturnsShortLink", "UnitTests$Codes#generatesUniqueBase62Codes"]
+      REQ-2: ["LinkApiIntegrationTest#customAliasConflictIs409", "LinkApiIntegrationTest#invalidAliasesRejected"]
+      REQ-3: ["LinkApiIntegrationTest#redirectIsCountedInStats", "LinkApiIntegrationTest#unknownCodeIs404"]
+      REQ-4: ["LinkApiIntegrationTest#deleteDisablesLink"]
+      REQ-5: ["LinkApiIntegrationTest#redirectIsCountedInStats", "UnitTests$Privacy#visitorIdIsStablePerDayAndNotTheRawIp", "UnitTests$Privacy#referrerKeepsHostOnly"]
+      REQ-6: ["SecurityIntegrationTest#apiKeyRequiredForManagementButNotForRedirects"]
+      REQ-7: ["SecurityIntegrationTest#apiKeyRequiredForManagementButNotForRedirects", "UnitTests$RateLimiting#bucketRefillsOverTime"]
+      REQ-8: ["LinkApiIntegrationTest#invalidUrlsRejected", "UnitTests$Urls#rejectsPrivateAndNonHttp"]
+      REQ-9: ["LinkApiIntegrationTest#healthAndReadiness"]
+    attempts:
+      - note: "Full v1 implementation, but codes use java.util.Random"
+        faultInjection: true     # deliberate defect: the security review must catch it and loop back
+        operations:
+          - { op: copyTree, from: changeset }
+          - op: replace
+            path: src/main/java/com/acme/shortener/service/CodeGenerator.java
+            find: "private final SecureRandom random = new SecureRandom();"
+            with: "private final java.util.Random random = new java.util.Random();"
+      - note: "Full v1 implementation with SecureRandom (addresses SEC-003 from the security review)"
+        operations:
+          - { op: copyTree, from: changeset }
+        decisions:
+          - topic: Remediation of SEC-003
+            choice: Use SecureRandom for code generation
+            rationale: Codes from java.util.Random can be predicted from a few samples, enabling enumeration of private links
+            alternatives: ["Keep Random and add rate limiting (does not remove predictability)"]

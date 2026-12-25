@@ -1,0 +1,104 @@
+spring:
+  application:
+    name: sdlc-orchestrator
+  main:
+    banner-mode: off
+
+server:
+  port: 8090
+  address: 127.0.0.1
+
+orchestrator:
+  # Paths are relative to the directory the orchestrator is started from (the repository root).
+  runs-dir: runs
+  # The GitHub repository 'build' works on when a request names none (env ORCHESTRATOR_REPOSITORY). A name that
+  # does not exist yet is a new service: its repository is created, private, at its first approved release.
+  repository: ${ORCHESTRATOR_REPOSITORY:alexiao94/shortener-service}
+  # The orchestrator's own clone of each repository (reset to origin/main before every run; never edit it).
+  repos-dir: repos
+  # A local folder instead of a repository: build --target=DIR (released by copying, or as a pull request
+  # if the folder is inside a git repository).
+  target: build/local/shortener-service
+  parallelism: 4
+  release:
+    # pull-request: approving a build's release pushes a branch and opens a PR on the target's repository
+    # (git + gh, authenticated as you); the run waits at 'merge' until the PR is merged (released) or closed.
+    # directory: the release is copied into the target folder (offline, or without GitHub).
+    mode: ${ORCHESTRATOR_RELEASE_MODE:pull-request}
+    base-branch: main
+    # How often the console checks open release PRs on GitHub.
+    poll: 30s
+  deployment:
+    # The running service container the console reports on (docker inspect: image version, commit, health).
+    container: url_shortener-shortener-1
+  maven:
+    command: ""
+    offline: false
+  llm:
+    # Default Claude model and effort (provider anthropic).
+    model: claude-opus-5-5
+    effort: medium
+    # provider:model for every role not set under 'models'; empty = anthropic:<model> above.
+    # e.g. ollama:qwen2.5-coder:32b to run fully offline (env ORCHESTRATOR_LLM_DEFAULT_MODEL).
+    default-model: ""
+  # Model per agent role, written provider:model. Unset roles use llm.default-model. A run can override
+  # any role (--model on the CLI, the model pickers in the web console).
+  #   anthropic:claude-opus-5-5        Claude (ANTHROPIC_API_KEY or 'ant auth login')
+  #   github:openai/gpt-4.1            GitHub Models catalog id (GITHUB_MODELS_TOKEN, models: read)
+  #   ollama:qwen2.5-coder:32b         a model pulled on a local Ollama server (no key, offline)
+  #   claude-code:claude-sonnet-5-5    Claude through the Claude Code program signed in to your Claude
+  #                                    subscription (plan usage limits, no API billing; personal use only)
+  models: {}
+  providers:
+    github:
+      base-url: https://models.github.ai/inference
+    ollama:
+      # Ollama's OpenAI-compatible API. In Docker: http://host.docker.internal:11434/v1 (env OLLAMA_BASE_URL).
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434/v1}
+      # Local models are slow on long prompts; one model turn may take minutes.
+      timeout: 30m
+    claude-code:
+      # The Claude Code program; empty = claude on the PATH, else the copy in the VS Code extension
+      # (env CLAUDE_CODE_COMMAND). Sign in once with 'claude auth login' (a Claude subscription).
+      command: ${CLAUDE_CODE_COMMAND:}
+      # One request: a whole implementation loop runs in one claude -p call.
+      timeout: 60m
+  # Live agents' role prompts: empty = the Markdown files packaged in the jar (prompts/*.md).
+  # Point at a directory to use edited copies without rebuilding.
+  prompts:
+    dir: ""
+  policy:
+    # Which AI providers may receive the codebase and requirements. A data-handling decision for the
+    # organisation, like the dependency allowlist below. ollama runs on this machine: nothing is sent out.
+    # claude-code (a Claude subscription through Claude Code) is off unless listed here: it is for one
+    # person on their own machine. A hosted or shared deployment needs Anthropic's authorization to use
+    # subscription sign-in, so leave it out there. Turn it on locally with
+    # ORCHESTRATOR_ALLOWED_PROVIDERS=anthropic,claude-code,github,ollama
+    allowed-providers: ${ORCHESTRATOR_ALLOWED_PROVIDERS:anthropic,github,ollama}
+    # CC-006: dependencies an agent may add without a human approving them. Organisation-wide supply-chain
+    # policy; the conventions file tells the agents the same list.
+    allowed-dependencies:
+      - org.springframework.boot:spring-boot-starter-webmvc
+      - org.springframework.boot:spring-boot-starter-jdbc
+      - org.springframework.boot:spring-boot-starter-validation
+      - org.springframework.boot:spring-boot-starter-flyway
+      - org.springframework.boot:spring-boot-starter-data-redis
+      - org.springframework.boot:spring-boot-starter-security
+      - org.springframework.boot:spring-boot-starter-actuator
+      - org.springframework.boot:spring-boot-starter-test
+      - org.springframework.boot:spring-boot-testcontainers
+      - org.springframework.security:spring-security-test
+      - org.flywaydb:flyway-database-postgresql
+      - org.postgresql:postgresql
+      - io.micrometer:micrometer-registry-prometheus
+      - org.springdoc:springdoc-openapi-starter-webmvc-ui
+      - org.testcontainers:testcontainers-postgresql
+      - org.testcontainers:testcontainers-junit-jupiter
+      - com.h2database:h2   # the lightweight replay (offline) version
+
+logging:
+  level:
+    root: WARN
+    com.acme.orchestrator: INFO
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level %msg%n"
